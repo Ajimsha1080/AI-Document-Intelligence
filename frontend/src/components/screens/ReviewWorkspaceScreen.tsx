@@ -19,6 +19,7 @@ export function ReviewWorkspaceScreen() {
     userRole,
     activeFieldKey,
     setActiveFieldKey,
+    refreshDocuments,
   } = useApp();
 
   const doc = documents.find((d) => d.id === selectedDocumentId) || documents[0];
@@ -62,6 +63,27 @@ export function ReviewWorkspaceScreen() {
 
   const currentDoc = (detailedDoc && detailedDoc.id === doc?.id) ? detailedDoc : doc;
   const isPdf = currentDoc?.fileName?.toLowerCase().endsWith(".pdf") || false;
+
+  // Auto-refresh when document is processing or queued
+  useEffect(() => {
+    if (!doc?.id) return;
+    if (currentDoc.status !== "processing" && currentDoc.status !== "queued") return;
+
+    const timer = setInterval(async () => {
+      try {
+        const fullDoc = await api.documents.get(doc.id);
+        if (fullDoc) {
+          setDetailedDoc(fullDoc);
+          if (fullDoc.status !== "processing" && fullDoc.status !== "queued") {
+            clearInterval(timer);
+            refreshDocuments();
+          }
+        }
+      } catch {}
+    }, 1500);
+
+    return () => clearInterval(timer);
+  }, [doc?.id, currentDoc.status, refreshDocuments]);
 
   useEffect(() => {
     if (!doc?.id) return;
@@ -159,10 +181,16 @@ export function ReviewWorkspaceScreen() {
     (currentDoc.validationErrors || []).some((e: any) => e.severity === "error" && !e.isResolved);
 
   const isApproved = currentDoc.status === "approved";
-  const canApprove = (userRole === "admin" || !hasFailedErrors) && !isApproved;
+  const isProcessing = currentDoc.status === "processing" || currentDoc.status === "queued";
+  const canApprove = (userRole === "admin" || !hasFailedErrors) && !isApproved && !isProcessing;
 
   const handleApprove = async (forceOverride = false) => {
     if (!currentDoc?.id) return;
+
+    if (isProcessing) {
+      showToast("info", "Document is still being processed by the AI pipeline. Please wait a moment.", "المستند قيد المعالجة الآلية حالياً، يرجى الانتظار");
+      return;
+    }
 
     if (hasFailedErrors && !forceOverride) {
       if (userRole === "admin") {
@@ -368,7 +396,12 @@ export function ReviewWorkspaceScreen() {
         {/* Right: Fields, Checks & Review Actions */}
         <section className="flex-1 lg:flex-[2] border border-zinc-200 dark:border-zinc-800 rounded-xl bg-white dark:bg-zinc-900 flex flex-col shadow-xs overflow-hidden">
           {/* Issue Banner (Matching v2/ReviewPro.dc.html) */}
-          {hasFailedErrors ? (
+          {isProcessing ? (
+            <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
+              <RotateCw className="w-4 h-4 animate-spin shrink-0 text-zinc-900 dark:text-zinc-100" />
+              <span>Pipeline running: OCR extraction and validation checks in progress...</span>
+            </div>
+          ) : hasFailedErrors ? (
             <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col gap-2.5">
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
@@ -539,7 +572,7 @@ export function ReviewWorkspaceScreen() {
               <button
                 type="button"
                 onClick={handleReject}
-                disabled={isRejecting}
+                disabled={isRejecting || isProcessing}
                 className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 font-semibold text-xs transition disabled:opacity-50 cursor-pointer"
               >
                 Reject Document
@@ -551,13 +584,24 @@ export function ReviewWorkspaceScreen() {
                 className={`flex-[2] py-2.5 px-4 rounded-xl font-semibold text-xs transition shadow-xs flex items-center justify-center gap-2 ${
                   isApproved
                     ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 cursor-default"
+                    : isProcessing
+                    ? "bg-zinc-100 dark:bg-zinc-800/80 text-zinc-500 cursor-not-allowed border border-zinc-200 dark:border-zinc-700"
                     : canApprove
                     ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 hover:opacity-90 cursor-pointer"
                     : "bg-zinc-200 dark:bg-zinc-800 text-zinc-400 cursor-not-allowed"
                 }`}
               >
-                <Check className="w-4 h-4" />
-                <span>{isApproved ? "Approved" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
+                {isProcessing ? (
+                  <>
+                    <RotateCw className="w-4 h-4 animate-spin" />
+                    <span>Processing Pipeline...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>{isApproved ? "Approved" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
+                  </>
+                )}
               </button>
             </div>
             <div className="flex items-center justify-between text-[10px] text-zinc-400 font-medium">

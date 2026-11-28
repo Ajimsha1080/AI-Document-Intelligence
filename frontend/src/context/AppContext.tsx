@@ -525,7 +525,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const bulkApproveDocuments = (docIds: string[]) => {
-    docIds.forEach((id) => approveDocument(id));
+    const approvable = documents.filter(
+      (d) => docIds.includes(d.id) && (d.status === "needs_review" || d.status === "approved")
+    );
+    if (approvable.length === 0) {
+      showToast("info", "Selected documents are still processing.", "المستندات المحددة قيد المعالجة حالياً");
+      return;
+    }
+    approvable.forEach((d) => approveDocument(d.id));
   };
 
   const bulkDeleteDocuments = (docIds: string[]) => {
