@@ -181,10 +181,10 @@ export function CommandCenterScreen() {
             <div className="overflow-x-auto">
               <div className="min-w-[650px]">
                 <div className="grid grid-cols-12 gap-4 px-5 py-3.5 text-xs sm:text-sm font-semibold text-zinc-500 bg-zinc-50/80 dark:bg-zinc-950/60 border-b border-zinc-200 dark:border-zinc-800 uppercase tracking-wider">
-                  <span className="col-span-5">Document</span>
+                  <span className="col-span-4">Document</span>
                   <span className="col-span-3">Status</span>
                   <span className="col-span-2">Confidence</span>
-                  <span className="col-span-2 text-end">Action</span>
+                  <span className="col-span-3 text-end">Action</span>
                 </div>
 
                 <div className="divide-y divide-zinc-100 dark:divide-zinc-800/60">
@@ -216,7 +216,7 @@ export function CommandCenterScreen() {
                           }`}
                         >
                           {/* Document Name & Type */}
-                          <div className="col-span-5 flex flex-col min-w-0 gap-0.5">
+                          <div className="col-span-4 flex flex-col min-w-0 gap-0.5">
                             <span className="font-semibold text-zinc-900 dark:text-zinc-100 text-sm sm:text-base truncate">
                               {doc.fileName}
                             </span>
@@ -251,7 +251,7 @@ export function CommandCenterScreen() {
                           </div>
 
                           {/* Quick Action Button */}
-                          <div className="col-span-2 flex items-center justify-end gap-2">
+                          <div className="col-span-3 flex items-center justify-end gap-2">
                             <button
                               type="button"
                               onClick={() => handleOpenReview(doc.id)}

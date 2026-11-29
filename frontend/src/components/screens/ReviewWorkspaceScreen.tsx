@@ -322,18 +322,12 @@ export function ReviewWorkspaceScreen() {
             {isLoadingFile ? (
               <div className="text-xs text-zinc-400 animate-pulse">Loading sovereign document...</div>
             ) : isPdf && blobUrl ? (
-              <object
-                data={blobUrl}
-                type="application/pdf"
+              <iframe
+                src={`${blobUrl}#toolbar=0&navpanes=0`}
+                title={currentDoc.fileName}
                 style={{ visibility: isForceModalOpen ? "hidden" : "visible" }}
-                className="w-full h-full min-h-[500px] rounded-lg border border-zinc-200 dark:border-zinc-800 shadow-sm"
-              >
-                <iframe
-                  src={blobUrl}
-                  title={currentDoc.fileName}
-                  className="w-full h-full min-h-[500px] rounded-lg border-0"
-                />
-              </object>
+                className="w-full h-full min-h-[520px] rounded-lg border border-zinc-200 dark:border-zinc-800 shadow-sm bg-white"
+              />
             ) : blobUrl ? (
               <div
                 style={{ transform: `rotate(${rotation}deg)` }}

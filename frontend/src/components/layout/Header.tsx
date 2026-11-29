@@ -50,7 +50,7 @@ export function Header({ onOpenLoginModal }: HeaderProps) {
       </div>
 
       {/* Center: Command Palette Trigger (Desktop) */}
-      <div className="flex-1 max-w-sm md:max-w-md lg:max-w-xl mx-auto hidden md:block min-w-[240px] lg:min-w-[320px] px-2">
+      <div className="flex-1 max-w-sm md:max-w-md lg:max-w-xl mx-auto hidden lg:block min-w-[240px] lg:min-w-[320px] px-2">
         <button
           type="button"
           onClick={() => setIsCommandPaletteOpen(true)}
@@ -70,11 +70,11 @@ export function Header({ onOpenLoginModal }: HeaderProps) {
 
       {/* Right Controls */}
       <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-        {/* Mobile Search Button */}
+        {/* Mobile / Tablet Search Button */}
         <button
           type="button"
           onClick={() => setIsCommandPaletteOpen(true)}
-          className="md:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+          className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
           aria-label="Open Search Command Palette"
         >
           <Search className="w-4 h-4" />
