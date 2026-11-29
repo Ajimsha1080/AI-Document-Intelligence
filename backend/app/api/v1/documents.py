@@ -443,6 +443,39 @@ async def get_document_file(
         headers={"Content-Disposition": content_disposition}
     )
 
+@router.get("/{id}/preview")
+async def get_document_preview(
+    id: str,
+    request: Request,
+    page: int = Query(1, ge=1),
+    actor: AuthenticatedActor = Depends(require_permission(Permission.DOCUMENT_VIEW)),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Renders document page as a sovereign high-resolution raster image (PNG) for in-browser review.
+    Eliminates native browser PDF plugin compositing artifacts and enables interactive bounding box overlays.
+    """
+    stmt = select(Document).where(and_(Document.id == id, Document.tenant_id == actor.tenant_id))
+    res = await db.execute(stmt)
+    doc = res.scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+    content = storage_service.get_document_bytes(doc.storage_path)
+    if content.startswith(b"%PDF") or (doc.mime_type and doc.mime_type == "application/pdf"):
+        import pypdfium2 as pdfium
+        try:
+            pdf = pdfium.PdfDocument(content)
+            page_idx = min(page - 1, len(pdf) - 1)
+            pil_image = pdf[page_idx].render(scale=2.5).to_pil()
+            buf = io.BytesIO()
+            pil_image.save(buf, format="PNG")
+            return Response(content=buf.getvalue(), media_type="image/png")
+        except Exception:
+            return Response(content=content, media_type=doc.mime_type)
+
+    return Response(content=content, media_type=doc.mime_type or "image/png")
+
 @router.delete("/{id}")
 async def delete_document(
     id: str,

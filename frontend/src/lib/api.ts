@@ -450,7 +450,10 @@ export const api: ApiAdapter = {
     },
 
     async getFileBlobUrl(id: string): Promise<string> {
-      const res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
+      let res = await authFetch(`${API_BASE}/api/v1/documents/${id}/preview`);
+      if (!res.ok) {
+        res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
+      }
       if (!res.ok) throw new Error(`Failed to load preview for document ${id}`);
       const blob = await res.blob();
       return URL.createObjectURL(blob);
