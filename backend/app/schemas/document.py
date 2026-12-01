@@ -51,6 +51,7 @@ class DocumentResponse(BaseModel):
     status: str
     confidence_score: Optional[float] = None
     language_detected: Optional[str] = None
+    page_count: Optional[int] = None
     created_at: datetime
     updated_at: datetime
 

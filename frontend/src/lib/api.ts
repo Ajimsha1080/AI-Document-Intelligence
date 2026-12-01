@@ -257,7 +257,7 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
     uploadedAt: doc.created_at,
     processedAt: doc.updated_at,
     fileSizeKB: Math.round((doc.file_size || 0) / 1024),
-    pageCount: doc.pages?.length || 1,
+    pageCount: doc.page_count || doc.pages?.length || 1,
     extractedLanguage: (doc.language_detected as any) || "mixed",
     previewUrl,
     validationErrors,

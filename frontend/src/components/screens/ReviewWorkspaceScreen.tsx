@@ -257,7 +257,13 @@ export function ReviewWorkspaceScreen() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const key = e.key.toLowerCase();
-      if (key === "a" && canApprove && !isApproving) {
+      if (e.key === "ArrowLeft" && totalPages > 1) {
+        e.preventDefault();
+        setCurrentPage((p) => Math.max(1, p - 1));
+      } else if (e.key === "ArrowRight" && totalPages > 1) {
+        e.preventDefault();
+        setCurrentPage((p) => Math.min(totalPages, p + 1));
+      } else if (key === "a" && canApprove && !isApproving) {
         e.preventDefault();
         handleApprove(false);
       } else if (key === "r" && !isProcessing && !isRejected && !isRejecting) {
@@ -272,7 +278,7 @@ export function ReviewWorkspaceScreen() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isForceModalOpen, editingKey, currentDoc, canApprove, isApproving, isProcessing, isRejected, isRejecting, activeFieldKey, handleApprove, handleReject, startEdit]);
+  }, [isForceModalOpen, editingKey, currentDoc, totalPages, canApprove, isApproving, isProcessing, isRejected, isRejecting, activeFieldKey, handleApprove, handleReject, startEdit]);
 
   if (!doc) {
     return (
@@ -347,9 +353,9 @@ export function ReviewWorkspaceScreen() {
         {/* Left: Document Viewport */}
         <section className="flex-1 lg:flex-[3] border border-zinc-200 dark:border-zinc-800 rounded-xl bg-zinc-100 dark:bg-zinc-950/60 overflow-hidden flex flex-col shadow-xs">
           {/* Viewport Toolbar */}
-          <div className="flex items-center justify-between px-4 py-2.5 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
             <div className="flex items-center gap-2">
-              <span>
+              <span className="font-medium text-zinc-700 dark:text-zinc-300">
                 Page {currentPage} of {totalPages}
               </span>
               {totalPages > 1 && (
@@ -358,17 +364,31 @@ export function ReviewWorkspaceScreen() {
                     type="button"
                     disabled={currentPage <= 1}
                     onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                    className="px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer font-semibold"
+                    title="Previous page (Left Arrow)"
                   >
-                    ‹
+                    ‹ Prev
                   </button>
+                  <select
+                    aria-label="Jump to page"
+                    value={currentPage}
+                    onChange={(e) => setCurrentPage(Number(e.target.value))}
+                    className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs cursor-pointer"
+                  >
+                    {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((p) => (
+                      <option key={p} value={p}>
+                        {p} / {totalPages}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     disabled={currentPage >= totalPages}
                     onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                    className="px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer font-semibold"
+                    title="Next page (Right Arrow)"
                   >
-                    ›
+                    Next ›
                   </button>
                 </div>
               )}
@@ -413,7 +433,7 @@ export function ReviewWorkspaceScreen() {
                 />
                 {/* Real field bounding box overlays */}
                 {(currentDoc.fields || []).map((field: any) => {
-                  if (!field.bbox) return null;
+                  if (!field.bbox || (field.page && field.page !== currentPage)) return null;
                   const isSelected = activeFieldKey === field.key;
                   return (
                     <div

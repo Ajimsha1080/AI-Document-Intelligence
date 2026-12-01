@@ -88,7 +88,26 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
             doc.confidence_score = 0.30
             from sqlalchemy import delete
             await db.execute(delete(ValidationResult).where(ValidationResult.document_id == doc.id))
+            await db.execute(delete(DocumentPage).where(DocumentPage.document_id == doc.id))
             await db.flush()
+            total_pdf_pages = 1
+            if is_pdf:
+                try:
+                    import pypdfium2 as pdfium
+                    total_pdf_pages = max(1, len(pdfium.PdfDocument(raw_bytes)))
+                except Exception:
+                    total_pdf_pages = 1
+            for p_num in range(1, total_pdf_pages + 1):
+                db.add(
+                    DocumentPage(
+                        document_id=doc.id,
+                        tenant_id=doc.tenant_id,
+                        page_number=p_num,
+                        image_path=doc.storage_path,
+                        width=1000,
+                        height=1400,
+                    )
+                )
             val_row = ValidationResult(
                 document_id=doc.id,
                 tenant_id=doc.tenant_id,

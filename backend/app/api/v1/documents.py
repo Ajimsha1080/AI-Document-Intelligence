@@ -322,6 +322,36 @@ async def get_document(
     )
     validations = val_res.scalars().all()
 
+    # Determine real page count (especially for multi-page PDFs with missing DB page rows)
+    real_page_count = len(pages) if pages else 1
+    if (doc.mime_type == "application/pdf" or (doc.file_name and doc.file_name.lower().endswith(".pdf"))):
+        try:
+            import pypdfium2 as pdfium
+            pdf_bytes = storage_service.get_document_bytes(doc.storage_path)
+            if pdf_bytes and pdf_bytes.startswith(b"%PDF"):
+                pdf_doc = pdfium.PdfDocument(pdf_bytes)
+                if len(pdf_doc) > 0:
+                    real_page_count = len(pdf_doc)
+        except Exception:
+            pass
+
+    if len(pages) < real_page_count:
+        existing_nums = {p.page_number for p in pages}
+        from app.schemas.document import DocumentPageResponse
+        pages = list(pages)
+        for p_num in range(1, real_page_count + 1):
+            if p_num not in existing_nums:
+                pages.append(
+                    DocumentPageResponse(
+                        id=f"{doc.id}-page-{p_num}",
+                        page_number=p_num,
+                        image_path=doc.storage_path,
+                        width=1000,
+                        height=1400,
+                    )
+                )
+        pages.sort(key=lambda p: p.page_number)
+
     # Log audit event
     client_ip = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")
@@ -391,6 +421,7 @@ async def get_document(
         status=doc.status,
         confidence_score=doc.confidence_score,
         language_detected=doc.language_detected,
+        page_count=real_page_count,
         created_at=doc.created_at,
         updated_at=doc.updated_at,
         extracted_fields=response_fields,
