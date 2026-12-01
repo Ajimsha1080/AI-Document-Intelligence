@@ -563,7 +563,7 @@ async def test_worker_runs_delayed_retries(monkeypatch):
         def work(self, **k): seen.update(k)
     monkeypatch.setattr(cli, "get_worker_redis_client", lambda: object())
     monkeypatch.setattr(cli, "start_scheduler_thread", lambda: None)
-    monkeypatch.setattr(rq, "Worker", FakeWorker)
+    monkeypatch.setattr(rq, "SimpleWorker", FakeWorker)
     monkeypatch.setattr(rq, "Queue", lambda *a, **k: None)
     cli.main()
     assert seen.get("with_scheduler") is True
@@ -713,3 +713,19 @@ async def test_model_answers_are_checked():
     assert not has_content("[1]") and has_content("60 days [1]")
     assert numbers("AED 48,000.00") == numbers("٤٨٠٠٠ درهم") == {"48000"}
     assert not numbers("within 45 days") <= numbers("60 days written notice")
+
+
+async def test_redis_without_our_worker_is_not_used(monkeypatch):
+    """Another project's Redis on the default port used to swallow documents."""
+    import threading
+    import rq
+    from app.worker import queue as q
+    class Queue:
+        def enqueue(self, *a, **k): raise AssertionError("queued with no worker")
+    class Thread:
+        def __init__(self, *a, **k): pass
+        def start(self): pass
+    monkeypatch.setattr(q, "get_job_queue", lambda: Queue())
+    monkeypatch.setattr(rq.Worker, "count", classmethod(lambda cls, **k: 0))
+    monkeypatch.setattr(threading, "Thread", Thread)
+    assert q.enqueue_document_job("d", "t") == "thread-d"

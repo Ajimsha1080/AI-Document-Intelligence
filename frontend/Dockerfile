@@ -20,4 +20,4 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 USER node
 EXPOSE 3000
-CMD ["npm", "start"]
+CMD ["npx", "next", "start", "-H", "0.0.0.0"]

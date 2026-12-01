@@ -1,6 +1,6 @@
 # Sovereign UAE Document Intelligence Pipeline Evaluation Report
 
-**Evaluation Timestamp:** `2026-12-01 23:07:08Z`  
+**Evaluation Timestamp:** `2026-12-01 23:18:39Z`  
 **RAG embedding:** `FastEmbedMultilingualProvider` · RAG figures come from a small fixed set of 16 questions  
 **Matching:** strict (whole value, case-insensitive). All documents are synthetic, so real-world accuracy will differ.  
 **OCR Engine:** `tesseract`  
@@ -19,8 +19,8 @@
 | **Total Evaluated Documents** | `150` | `40` | `110` | ≥ 150 |
 | **Exact-Match Rate (All Fields)** | `85.3%` | `100.0%` | `80.0%` | Real-World Baseline |
 | **Average Extraction Confidence** | `90.5%` | `93.0%` | `89.5%` | Calibrated |
-| **Mean Latency / Doc** | `3066.7 ms` | - | - | < 2,500 ms |
-| **p95 Latency** | `7243.5 ms` | - | - | < 3,500 ms |
+| **Mean Latency / Doc** | `2358.5 ms` | - | - | < 2,500 ms |
+| **p95 Latency** | `5806.3 ms` | - | - | < 3,500 ms |
 | **Outbound Network Egress** | not measured by this harness | - | - | 0 |
 
 ---
@@ -87,11 +87,11 @@ Evaluates empirical accuracy vs predicted confidence:
 
 ## 6. Latency Distribution
 
-- **Minimum (p0):** `1121.06 ms`
-- **Median (p50):** `2409.66 ms`
-- **Average (Mean):** `3066.70 ms`
-- **95th Percentile (p95):** `7243.47 ms`
-- **Maximum (p100):** `13445.63 ms`
+- **Minimum (p0):** `1079.89 ms`
+- **Median (p50):** `1781.38 ms`
+- **Average (Mean):** `2358.51 ms`
+- **95th Percentile (p95):** `5806.29 ms`
+- **Maximum (p100):** `8641.34 ms`
 
 ---
 

@@ -30,6 +30,8 @@ npm ci
 npm run build && npm start               # http://localhost:3000
 ```
 
+On Windows, `.\start_local.ps1` starts both on this PC only (`-Upgrade` first backs up and updates the database).
+
 A local SQLite database is created automatically. PostgreSQL is managed with `alembic upgrade head`.
 
 ## Demo mode
