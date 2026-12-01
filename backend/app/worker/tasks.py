@@ -87,27 +87,87 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
             doc.status = "needs_review"
             doc.confidence_score = 0.30
             from sqlalchemy import delete
+            from app.models.document_chunk import DocumentChunk
+            from app.services.rag.chunker import chunk_document_tokens, chunk_text_fallback
+            from app.services.rag.providers import get_default_embedding_provider
+
             await db.execute(delete(ValidationResult).where(ValidationResult.document_id == doc.id))
             await db.execute(delete(DocumentPage).where(DocumentPage.document_id == doc.id))
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
             await db.flush()
-            total_pdf_pages = 1
-            if is_pdf:
-                try:
-                    import pypdfium2 as pdfium
-                    total_pdf_pages = max(1, len(pdfium.PdfDocument(raw_bytes)))
-                except Exception:
-                    total_pdf_pages = 1
-            for p_num in range(1, total_pdf_pages + 1):
-                db.add(
-                    DocumentPage(
-                        document_id=doc.id,
-                        tenant_id=doc.tenant_id,
-                        page_number=p_num,
-                        image_path=doc.storage_path,
-                        width=1000,
-                        height=1400,
+
+            # Persist all DocumentPage rows and index RAG chunks even for custom/unknown PDFs
+            unknown_pages = []
+            try:
+                if hasattr(provider, "_get_document_tokens_and_pages"):
+                    _, unknown_pages, _ = provider._get_document_tokens_and_pages(processed_bytes)
+            except Exception:
+                unknown_pages = []
+
+            if unknown_pages:
+                embedder = get_default_embedding_provider()
+                for p in unknown_pages:
+                    db.add(
+                        DocumentPage(
+                            document_id=doc.id,
+                            tenant_id=doc.tenant_id,
+                            page_number=p.page_number,
+                            image_path=doc.storage_path,
+                            width=p.width,
+                            height=p.height,
+                        )
                     )
-                )
+                    p_tokens = getattr(p, "blocks", []) or []
+                    if p_tokens:
+                        for ch in chunk_document_tokens(p_tokens, target_chunk_tokens=40, page_number=p.page_number):
+                            db.add(
+                                DocumentChunk(
+                                    document_id=doc.id,
+                                    tenant_id=doc.tenant_id,
+                                    page_number=ch["page_number"],
+                                    chunk_index=ch["chunk_index"],
+                                    chunk_text=ch["chunk_text"],
+                                    chunk_text_normalized=ch["chunk_text_normalized"],
+                                    bounding_box=ch["bounding_box"],
+                                    embedding=embedder.embed_query(ch["chunk_text"]),
+                                    token_count=ch["token_count"],
+                                )
+                            )
+            else:
+                total_pdf_pages = 1
+                if is_pdf:
+                    try:
+                        import pypdfium2 as pdfium
+                        total_pdf_pages = max(1, len(pdfium.PdfDocument(raw_bytes)))
+                    except Exception:
+                        total_pdf_pages = 1
+                for p_num in range(1, total_pdf_pages + 1):
+                    db.add(
+                        DocumentPage(
+                            document_id=doc.id,
+                            tenant_id=doc.tenant_id,
+                            page_number=p_num,
+                            image_path=doc.storage_path,
+                            width=1000,
+                            height=1400,
+                        )
+                    )
+                if doc.file_name:
+                    embedder = get_default_embedding_provider()
+                    for ch in chunk_text_fallback(doc.file_name, target_words=20, page_number=1):
+                        db.add(
+                            DocumentChunk(
+                                document_id=doc.id,
+                                tenant_id=doc.tenant_id,
+                                page_number=1,
+                                chunk_index=ch["chunk_index"],
+                                chunk_text=ch["chunk_text"],
+                                chunk_text_normalized=ch["chunk_text_normalized"],
+                                bounding_box=ch["bounding_box"],
+                                embedding=embedder.embed_query(ch["chunk_text"]),
+                                token_count=ch["token_count"],
+                            )
+                        )
             val_row = ValidationResult(
                 document_id=doc.id,
                 tenant_id=doc.tenant_id,

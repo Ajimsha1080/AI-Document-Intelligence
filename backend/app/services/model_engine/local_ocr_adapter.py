@@ -102,18 +102,51 @@ class LocalOCRAdapter(BaseModelProvider):
             try:
                 import pypdfium2 as pdfium
                 pdf = pdfium.PdfDocument(document_bytes)
-                num_pages = min(10, len(pdf))
+                num_pages = len(pdf)
                 for page_idx in range(num_pages):
                     page = pdf[page_idx]
-                    pil_img = page.render(scale=2.0).to_pil()
-                    img_w, img_h = pil_img.size
-                    buf = io.BytesIO()
-                    pil_img.save(buf, format="PNG")
-                    p_bytes = buf.getvalue()
+                    page_w, page_h = page.get_size()
+                    img_w = max(1, int(round(page_w * 2.0)))
+                    img_h = max(1, int(round(page_h * 2.0)))
+                    p_tokens: List[Dict[str, Any]] = []
+
+                    # Fast digital PDF text extraction first; fallback to Tesseract for scanned pages
                     try:
-                        p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h, page_number=page_idx + 1)
-                    except TypeError:
-                        p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h)
+                        textpage = page.get_textpage()
+                        digital_text = (textpage.get_text_range() or "").strip()
+                        if len(digital_text) >= 15:
+                            words = [w for w in digital_text.split() if w]
+                            for idx_w, w in enumerate(words):
+                                row_y = round(min(0.95, 0.05 + (idx_w // 12) * 0.03), 4)
+                                col_x = round(min(0.90, 0.05 + (idx_w % 12) * 0.075), 4)
+                                p_tokens.append({
+                                    "text": w,
+                                    "box": BoundingBox(x=col_x, y=row_y, width=0.06, height=0.025, page=page_idx + 1),
+                                    "conf": 0.98,
+                                    "left": col_x,
+                                    "top": row_y,
+                                    "right": round(col_x + 0.06, 4),
+                                    "bottom": round(row_y + 0.025, 4),
+                                    "center_x": round(col_x + 0.03, 4),
+                                    "center_y": round(row_y + 0.0125, 4),
+                                    "page_number": page_idx + 1,
+                                    "line_num": idx_w // 12,
+                                    "block_num": 0,
+                                })
+                    except Exception:
+                        p_tokens = []
+
+                    if not p_tokens:
+                        pil_img = page.render(scale=2.0).to_pil()
+                        img_w, img_h = pil_img.size
+                        buf = io.BytesIO()
+                        pil_img.save(buf, format="PNG")
+                        p_bytes = buf.getvalue()
+                        try:
+                            p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h, page_number=page_idx + 1)
+                        except TypeError:
+                            p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h)
+
                     all_tokens.extend(p_tokens)
                     pages.append(DocumentPageLayout(
                         page_number=page_idx + 1,

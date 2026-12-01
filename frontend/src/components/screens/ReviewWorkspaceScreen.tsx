@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useApp } from "@/context/AppContext";
 import { ExtractedField } from "@/types";
 import { api } from "@/lib/api";
-import { ArrowLeft, CheckCircle2, AlertTriangle, RotateCw, Check, X } from "lucide-react";
+import { ArrowLeft, CheckCircle2, AlertTriangle, RotateCw, Check, X, Download } from "lucide-react";
 
 export function ReviewWorkspaceScreen() {
   const {
@@ -38,8 +38,9 @@ export function ReviewWorkspaceScreen() {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [isLoadingFile, setIsLoadingFile] = useState<boolean>(false);
 
-  // Reset page and rotation when switching documents
+  // Reset page, rotation, and cached detailed doc when switching documents
   useEffect(() => {
+    setDetailedDoc(null);
     setCurrentPage(1);
     setRotation(0);
     setEditingKey(null);
@@ -409,6 +410,26 @@ export function ReviewWorkspaceScreen() {
               >
                 Fit
               </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const rawUrl = await api.documents.getRawFileBlobUrl(currentDoc.id);
+                    const a = document.createElement("a");
+                    a.href = rawUrl;
+                    a.download = currentDoc.fileName || "document";
+                    a.click();
+                    URL.revokeObjectURL(rawUrl);
+                  } catch {
+                    showToast("error", "Failed to download original file", "تعذر تنزيل الملف الأصلي");
+                  }
+                }}
+                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
+                title="Download original file"
+              >
+                <Download className="w-3 h-3" />
+                <span>Original</span>
+              </button>
             </div>
           </div>
 
@@ -487,6 +508,11 @@ export function ReviewWorkspaceScreen() {
             <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
               <RotateCw className="w-4 h-4 animate-spin shrink-0 text-zinc-900 dark:text-zinc-100" />
               <span>Pipeline running: OCR extraction and validation checks in progress...</span>
+            </div>
+          ) : isRejected ? (
+            <div className="m-4 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center gap-2 text-rose-900 dark:text-rose-200 text-xs font-semibold">
+              <X className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              <span>Document rejected and locked in the sovereign audit trail.</span>
             </div>
           ) : hasFailedErrors ? (
             <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col gap-2.5">

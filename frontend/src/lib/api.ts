@@ -266,6 +266,77 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
   };
 }
 
+// Schema field & rule mappers (snake_case backend <-> camelCase UI)
+function mapBackendSchemaToUi(d: any): DocumentTypeSchema {
+  const rawFields = d.schema_definition?.fields || [];
+  const rawRules = d.schema_definition?.rules || d.schema_definition?.validation_rules || d.validation_rules || [];
+  return {
+    id: d.id,
+    code: d.code,
+    nameEn: d.name_en,
+    nameAr: d.name_ar,
+    descriptionEn: d.description || "",
+    descriptionAr: d.description || "",
+    fields: rawFields.map((f: any, idx: number) => ({
+      id: f.id || `${d.code}-${f.key || idx}`,
+      key: f.key || `field_${idx}`,
+      nameEn: f.name_en || f.nameEn || formatFieldNameEn(f.key || ""),
+      nameAr: f.name_ar || f.nameAr || formatFieldNameAr(f.key || ""),
+      dataType: (f.data_type || f.dataType || "string") as any,
+      required: f.required !== undefined ? Boolean(f.required) : true,
+      confidenceThreshold: f.confidence_threshold ?? f.confidenceThreshold ?? 0.85,
+      validationRegex: f.validation_regex || f.validationRegex || f.regexPattern,
+      section: (f.section || getFieldSection(f.key || "")) as any,
+    })),
+    rules: rawRules.map((r: any, idx: number) => ({
+      id: r.id || `${d.code}-rule-${idx}`,
+      nameEn: r.name_en || r.nameEn || r.rule_name || r.rule_type || "Validation Rule",
+      nameAr: r.name_ar || r.nameAr || r.rule_name || "قاعدة تحقق",
+      ruleType: (r.rule_type || r.ruleType || "format_match") as any,
+      targetField: r.target_field || r.targetField || "",
+      severity: (r.severity || "error") as any,
+      enabled: r.enabled !== undefined ? Boolean(r.enabled) : true,
+    })),
+    isStandard: ["emirates_id", "uae_trade_license", "commercial_invoice"].includes(d.code),
+  };
+}
+
+function mapUiSchemaToBackendDef(schema: DocumentTypeSchema) {
+  return {
+    version: "1.0",
+    fields: (schema.fields || []).map((f) => ({
+      key: f.key,
+      name_en: f.nameEn,
+      name_ar: f.nameAr || f.nameEn,
+      data_type: f.dataType || "string",
+      required: Boolean(f.required),
+      confidence_threshold: typeof f.confidenceThreshold === "number" ? f.confidenceThreshold : 0.85,
+      validation_regex: f.validationRegex || null,
+    })),
+    rules: (schema.rules || []).map((r) => ({
+      id: r.id,
+      name_en: r.nameEn,
+      name_ar: r.nameAr,
+      rule_type: r.ruleType,
+      target_field: r.targetField,
+      severity: r.severity,
+      enabled: Boolean(r.enabled),
+    })),
+  };
+}
+
+async function extractApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const err = await res.json();
+    if (Array.isArray(err.detail)) {
+      return err.detail.map((d: any) => d.msg || JSON.stringify(d)).join(", ");
+    }
+    if (typeof err.detail === "string") return err.detail;
+    if (err.detail) return JSON.stringify(err.detail);
+  } catch {}
+  return fallback;
+}
+
 // Convert Backend Audit Log JSON to frontend AuditLogEntry
 export function mapBackendAuditToEntry(log: any): AuditLogEntry {
   const actionMap: Record<string, string> = {
@@ -324,6 +395,7 @@ export interface ApiAdapter {
     list: (params?: { status?: string; limit?: number; offset?: number }) => Promise<DocumentItem[]>;
     get: (id: string) => Promise<DocumentItem>;
     getFileBlobUrl: (id: string, page?: number) => Promise<string>;
+    getRawFileBlobUrl: (id: string) => Promise<string>;
     upload: (file: File, docType?: string, onProgress?: (p: number) => void) => Promise<DocumentItem>;
     correctField: (id: string, fieldName: string, correctedValue: string, reason?: string) => Promise<ExtractedField>;
     approve: (id: string, force?: boolean, reason?: string) => Promise<{ status: string; webhook?: any }>;
@@ -455,6 +527,13 @@ export const api: ApiAdapter = {
         res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
       }
       if (!res.ok) throw new Error(`Failed to load preview for document ${id}`);
+      const blob = await res.blob();
+      return URL.createObjectURL(blob);
+    },
+
+    async getRawFileBlobUrl(id: string): Promise<string> {
+      const res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
+      if (!res.ok) throw new Error(`Failed to download original file for document ${id}`);
       const blob = await res.blob();
       return URL.createObjectURL(blob);
     },
@@ -668,51 +747,27 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/document-types/`);
       if (!res.ok) return [];
       const data = await res.json();
-      return data.map((d: any) => ({
-        id: d.id,
-        code: d.code,
-        nameEn: d.name_en,
-        nameAr: d.name_ar,
-        descriptionEn: d.description || "",
-        descriptionAr: d.description || "",
-        fields: d.schema_definition?.fields || [],
-        rules: d.schema_definition?.rules || d.schema_definition?.validation_rules || d.validation_rules || [],
-        isStandard: ["emirates_id", "uae_trade_license", "commercial_invoice"].includes(d.code),
-      }));
+      return data.map(mapBackendSchemaToUi);
     },
 
     async save(schema: DocumentTypeSchema) {
       const isExistingUuid = schema.id && schema.id.length === 36 && schema.id.includes("-");
+      const schemaDef = mapUiSchemaToBackendDef(schema);
       if (isExistingUuid) {
         const res = await authFetch(`${API_BASE}/api/v1/document-types/${schema.id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             name_en: schema.nameEn,
-            name_ar: schema.nameAr,
-            description: schema.descriptionEn,
-            schema_definition: {
-              fields: schema.fields,
-              rules: schema.rules,
-            },
+            name_ar: schema.nameAr || schema.nameEn,
+            description: schema.descriptionEn || "",
+            schema_definition: schemaDef,
           }),
         });
         if (!res.ok) {
-          const err = await res.json().catch(() => ({ detail: "Failed to update schema" }));
-          throw new Error(err.detail || "Failed to update schema");
+          throw new Error(await extractApiError(res, "Failed to update schema"));
         }
-        const d = await res.json();
-        return {
-          id: d.id,
-          code: d.code,
-          nameEn: d.name_en,
-          nameAr: d.name_ar,
-          descriptionEn: d.description || "",
-          descriptionAr: d.description || "",
-          fields: d.schema_definition?.fields || [],
-          rules: d.schema_definition?.rules || d.schema_definition?.validation_rules || [],
-          isStandard: ["emirates_id", "uae_trade_license", "commercial_invoice"].includes(d.code),
-        };
+        return mapBackendSchemaToUi(await res.json());
       } else {
         const res = await authFetch(`${API_BASE}/api/v1/document-types/`, {
           method: "POST",
@@ -720,30 +775,15 @@ export const api: ApiAdapter = {
           body: JSON.stringify({
             code: schema.code,
             name_en: schema.nameEn,
-            name_ar: schema.nameAr,
-            description: schema.descriptionEn,
-            schema_definition: {
-              fields: schema.fields,
-              rules: schema.rules,
-            },
+            name_ar: schema.nameAr || schema.nameEn,
+            description: schema.descriptionEn || "",
+            schema_definition: schemaDef,
           }),
         });
         if (!res.ok) {
-          const err = await res.json().catch(() => ({ detail: "Failed to create schema" }));
-          throw new Error(err.detail || "Failed to create schema");
+          throw new Error(await extractApiError(res, "Failed to create schema"));
         }
-        const d = await res.json();
-        return {
-          id: d.id,
-          code: d.code,
-          nameEn: d.name_en,
-          nameAr: d.name_ar,
-          descriptionEn: d.description || "",
-          descriptionAr: d.description || "",
-          fields: d.schema_definition?.fields || [],
-          rules: d.schema_definition?.rules || d.schema_definition?.validation_rules || [],
-          isStandard: ["emirates_id", "uae_trade_license", "commercial_invoice"].includes(d.code),
-        };
+        return mapBackendSchemaToUi(await res.json());
       }
     },
 
@@ -751,7 +791,7 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/document-types/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) throw new Error("Failed to delete schema");
+      if (!res.ok) throw new Error(await extractApiError(res, "Failed to delete schema"));
     },
   },
 

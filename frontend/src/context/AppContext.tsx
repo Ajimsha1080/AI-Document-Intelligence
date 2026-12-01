@@ -558,6 +558,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("success", `Schema '${saved.nameEn}' created!`, `تم إنشاء القالب '${saved.nameAr}'!`);
     } catch (err: any) {
       showToast("error", `Failed to save schema: ${err.message}`, "فشل حفظ القالب");
+      throw err;
     }
   };
 
@@ -581,6 +582,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("info", "Schema deleted.", "تم حذف القالب.");
     } catch (err: any) {
       showToast("error", `Failed to delete schema: ${err.message}`, "فشل حذف القالب");
+      throw err;
     }
   };
 

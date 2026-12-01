@@ -224,10 +224,18 @@ async def list_documents(
     total_res = await db.execute(count_stmt)
     total = total_res.scalar() or 0
 
-    # Query page with document_type_code
+    # Query page with document_type_code and page_count
+    page_count_sq = (
+        select(DocumentPage.document_id, func.count(DocumentPage.id).label("page_count"))
+        .where(DocumentPage.tenant_id == actor.tenant_id)
+        .group_by(DocumentPage.document_id)
+        .subquery()
+    )
+
     stmt = (
-        select(Document, DocumentType.code)
+        select(Document, DocumentType.code, func.coalesce(page_count_sq.c.page_count, 1))
         .outerjoin(DocumentType, Document.document_type_id == DocumentType.id)
+        .outerjoin(page_count_sq, Document.id == page_count_sq.c.document_id)
         .where(and_(*conditions))
         .order_by(desc(Document.created_at))
         .limit(limit)
@@ -250,10 +258,11 @@ async def list_documents(
                 status=d.status,
                 confidence_score=d.confidence_score,
                 language_detected=d.language_detected,
+                page_count=int(p_count or 1),
                 created_at=d.created_at,
                 updated_at=d.updated_at
             )
-            for d, code in rows
+            for d, code, p_count in rows
         ]
     )
 
@@ -337,19 +346,20 @@ async def get_document(
 
     if len(pages) < real_page_count:
         existing_nums = {p.page_number for p in pages}
-        from app.schemas.document import DocumentPageResponse
         pages = list(pages)
         for p_num in range(1, real_page_count + 1):
             if p_num not in existing_nums:
-                pages.append(
-                    DocumentPageResponse(
-                        id=f"{doc.id}-page-{p_num}",
-                        page_number=p_num,
-                        image_path=doc.storage_path,
-                        width=1000,
-                        height=1400,
-                    )
+                new_page = DocumentPage(
+                    document_id=doc.id,
+                    tenant_id=doc.tenant_id,
+                    page_number=p_num,
+                    image_path=doc.storage_path,
+                    width=1000,
+                    height=1400,
                 )
+                db.add(new_page)
+                pages.append(new_page)
+        await db.flush()
         pages.sort(key=lambda p: p.page_number)
 
     # Log audit event

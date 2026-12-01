@@ -173,3 +173,132 @@ async def test_auth_and_document_lifecycle(test_client):
     rag_json = r_rag.json()
     assert rag_json["citations"]
     assert rag_json["citations"][0]["document_name"] == "sample.png"
+
+
+@pytest.mark.asyncio
+async def test_multipage_pdf_and_schema_crud(test_client):
+    client, SessionLocal = test_client
+
+    login_res = await client.post(
+        "/api/v1/auth/login",
+        json={"email": settings.DEFAULT_ADMIN_EMAIL, "password": settings.DEFAULT_ADMIN_PASSWORD},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Create a 5-page PDF in memory via PIL
+    page_images = [Image.new("RGB", (300, 400), color="white") for _ in range(5)]
+    pdf_buf = io.BytesIO()
+    page_images[0].save(pdf_buf, format="PDF", save_all=True, append_images=page_images[1:])
+    pdf_bytes = pdf_buf.getvalue()
+
+    pdf_path = storage_service.upload_document_file(
+        tenant_id=settings.DEFAULT_TENANT_ID,
+        document_id="doc-pdf-5",
+        filename="multipage_manual.pdf",
+        content=pdf_bytes,
+        mime_type="application/pdf",
+    )
+
+    async with SessionLocal() as db:
+        db.add(
+            Document(
+                id="doc-pdf-5",
+                tenant_id=settings.DEFAULT_TENANT_ID,
+                file_name="multipage_manual.pdf",
+                file_size=len(pdf_bytes),
+                mime_type="application/pdf",
+                storage_path=pdf_path,
+                status="queued",
+            )
+        )
+        await db.commit()
+
+    # Run pipeline on unknown/multi-page PDF
+    from app.worker.tasks import process_document_pipeline
+    async with SessionLocal() as db:
+        processed = await process_document_pipeline("doc-pdf-5", settings.DEFAULT_TENANT_ID, db=db)
+        assert processed.status == "needs_review"
+
+    # Both list and detail endpoints report page_count == 5
+    r_list = await client.get("/api/v1/documents/", headers=headers)
+    assert r_list.status_code == 200
+    pdf_item = next(d for d in r_list.json()["documents"] if d["id"] == "doc-pdf-5")
+    assert pdf_item["page_count"] == 5
+
+    r_detail = await client.get("/api/v1/documents/doc-pdf-5", headers=headers)
+    assert r_detail.status_code == 200
+    detail_json = r_detail.json()
+    assert detail_json["page_count"] == 5
+    assert len(detail_json["pages"]) == 5
+
+    # Preview renders page 1 and page 5 cleanly as PNG
+    for pg in (1, 5):
+        r_prev = await client.get(f"/api/v1/documents/doc-pdf-5/preview?page={pg}", headers=headers)
+        assert r_prev.status_code == 200
+        assert r_prev.headers["content-type"].startswith("image/png")
+
+    # Reject flow sets status to 'rejected'
+    r_rej = await client.post(
+        "/api/v1/documents/doc-pdf-5/reject",
+        json={"rejection_reason": "Test reject"},
+        headers=headers,
+    )
+    assert r_rej.status_code == 200
+    assert r_rej.json()["status"] == "rejected"
+
+    # 2. Custom Document Type Schema CRUD (create -> update -> delete)
+    r_create = await client.post(
+        "/api/v1/document-types/",
+        json={
+            "code": "sop_manual",
+            "name_en": "Company SOP Manual",
+            "name_ar": "دليل العمليات",
+            "description": "Custom SOP schema",
+            "schema_definition": {
+                "version": "1.0",
+                "fields": [
+                    {
+                        "key": "sop_id",
+                        "name_en": "SOP ID",
+                        "name_ar": "رقم الإجراء",
+                        "data_type": "string",
+                        "required": True,
+                        "confidence_threshold": 0.85,
+                    }
+                ],
+                "rules": [],
+            },
+        },
+        headers=headers,
+    )
+    assert r_create.status_code == 200
+    schema_id = r_create.json()["id"]
+
+    r_update = await client.put(
+        f"/api/v1/document-types/{schema_id}",
+        json={
+            "name_en": "Updated SOP Manual",
+            "schema_definition": {
+                "version": "1.0",
+                "fields": [
+                    {
+                        "key": "sop_id",
+                        "name_en": "SOP ID",
+                        "name_ar": "رقم الإجراء",
+                        "data_type": "string",
+                        "required": True,
+                        "confidence_threshold": 0.9,
+                    }
+                ],
+                "rules": [],
+            },
+        },
+        headers=headers,
+    )
+    assert r_update.status_code == 200
+    assert r_update.json()["name_en"] == "Updated SOP Manual"
+
+    r_del = await client.delete(f"/api/v1/document-types/{schema_id}", headers=headers)
+    assert r_del.status_code == 200
