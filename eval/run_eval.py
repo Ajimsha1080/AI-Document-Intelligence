@@ -35,13 +35,19 @@ from app.pipeline.preprocessor import ImagePreprocessor
 from app.services.model_engine.local_ocr_adapter import LocalOCRAdapter
 from app.pipeline.emirates_id_parser import normalize_arabic_digits, parse_date_string
 from app.services.rag.arabic_normalizer import normalize_arabic_text
-from app.services.rag.providers import LocalHashingSemanticEmbedding
+from app.services.rag.providers import get_default_embedding_provider
 from app.services.rag.retriever import HybridRetriever
 from app.services.rag.rag_service import SovereignRAGService
 
 DATASET_DIR = os.path.join(os.path.dirname(__file__), "dataset")
 REPORT_PATH = os.path.join(os.path.dirname(__file__), "report.md")
-REPORT_PATH_LEGACY = os.path.join(os.path.dirname(__file__), "evaluation_report.md")
+
+# Ground-truth key -> extracted field names that hold it
+FIELD_SOURCES = {
+    "name_ar": ["full_name_ar", "name_ar"],
+    "name_en": ["full_name_en", "name_en"],
+    "nationality": ["nationality_en", "nationality"],
+}
 
 CONFIDENCE_BUCKETS = [
     ("0.90 - 1.00", 0.90, 1.01),
@@ -76,21 +82,20 @@ def normalize_field_val(key: str, val: Any) -> str:
     return s
 
 def compare_field(field: str, expected: str, actual: str) -> bool:
+    """Strict comparison: partial matches do not count."""
     if not actual or not expected:
         return False
-    if field in ["id_number", "trn", "license_number", "invoice_number"]:
-        clean_exp = expected.replace("-", "").replace(" ", "").upper()
-        clean_act = actual.replace("-", "").replace(" ", "").upper()
-        return clean_exp == clean_act or clean_exp in clean_act or clean_act in clean_exp
-    elif field in ["name_ar", "name_en", "company_name_en", "company_name_ar", "supplier_name", "issuing_authority"]:
-        return (expected == actual) or (expected in actual) or (actual in expected)
-    elif field in ["total_amount", "vat_amount"]:
+    if field in ["total_amount", "vat_amount"]:
         try:
-            return abs(float(expected) - float(actual)) < 0.05
-        except Exception:
-            return expected == actual
-    else:
-        return expected == actual
+            return abs(float(expected) - float(actual)) < 0.005
+        except ValueError:
+            return False
+    if field.endswith("_ar"):
+        return normalize_arabic_text(expected) == normalize_arabic_text(actual)
+    return " ".join(expected.split()).upper() == " ".join(actual.split()).upper()
+
+def verdict(ok: bool) -> str:
+    return "PASSED" if ok else "**FAILED**"
 
 async def evaluate_sample(adapter: LocalOCRAdapter, img_path: str, truth: Dict[str, Any]) -> Dict[str, Any]:
     with open(img_path, "rb") as f:
@@ -129,9 +134,11 @@ async def evaluate_sample(adapter: LocalOCRAdapter, img_path: str, truth: Dict[s
 
     for field in eval_fields:
         expected = normalize_field_val(field, truth.get(field))
-        actual = normalize_field_val(field, extracted_dict.get(field))
+        sources = [k for k in FIELD_SOURCES.get(field, [field]) if extracted_dict.get(k)]
+        source = sources[0] if sources else field
+        actual = normalize_field_val(field, extracted_dict.get(source))
         matched = compare_field(field, expected, actual)
-        conf = field_confs.get(field, 0.0)
+        conf = field_confs.get(source, 0.0)
 
         field_results[field] = {
             "expected": expected,
@@ -188,7 +195,8 @@ async def run_rag_eval():
         )
         session.add(doc1)
 
-        embedder = LocalHashingSemanticEmbedding()
+        # Same embedder the product uses
+        embedder = get_default_embedding_provider()
 
         # Target chunk 1: Emirates ID Salem
         c1_text = "Identity Number 784-1988-1234567-1 Name SALEM RASHED SAIF ALSHAMSI Nationality United Arab Emirates Expiry Date 14/04/2028"
@@ -295,11 +303,19 @@ async def run_rag_eval():
         session.add_all([c1, c2, c3, c4])
 
         # Also add extracted fields for structured lookup router
-        f1 = ExtractedField(document_id=d1_id, tenant_id=t1_id, field_name="id_number", value="784-1988-1234567-1", confidence=0.99)
-        f2 = ExtractedField(document_id=d1_id, tenant_id=t1_id, field_name="name_en", value="SALEM RASHED SAIF ALSHAMSI", confidence=0.97)
-        f3 = ExtractedField(document_id=d2_id, tenant_id=t1_id, field_name="license_number", value="CN-1049281", confidence=0.96)
-        f4 = ExtractedField(document_id=d3_id, tenant_id=t1_id, field_name="total_amount", value="14500.00", confidence=0.95)
-        session.add_all([f1, f2, f3, f4])
+        # Fields as the pipeline stores them
+        stored = {
+            d1_id: {"id_number": "784-1988-1234567-1", "full_name_en": "SALEM RASHED SAIF ALSHAMSI",
+                    "full_name_ar": "سالم راشد سيف الشامسي", "expiry_date": "2028-04-14"},
+            d2_id: {"license_number": "CN-1049281", "company_name_en": "AL HILAL LOGISTICS SERVICES L.L.C",
+                    "company_name_ar": "الهلال لخدمات الدعم اللوجستي ذ.م.م",
+                    "issuing_authority": "Department of Economy and Tourism Dubai", "expiry_date": "2028-06-15"},
+            d3_id: {"invoice_number": "INV-2026-0041", "trn": "100345678900003",
+                    "supplier_name": "BARAKAH SUPPLIES & EQUIPMENT FZE", "total_amount": "14500.00", "vat_amount": "725.00"},
+        }
+        for did, values in stored.items():
+            for key, value in values.items():
+                session.add(ExtractedField(document_id=did, tenant_id=t1_id, field_name=key, value=value, confidence=0.97))
         await session.commit()
 
         # Run RAG test battery
@@ -322,6 +338,7 @@ async def run_rag_eval():
         citations_correct = []
 
         retriever = HybridRetriever()
+        doc_of_chunk = {c1_id: d1_id, c2_id: d2_id, c3_id: d3_id}
 
         for query, target_chunk_id in in_domain_tests:
             retrieved = await retriever.retrieve(session, tenant_id=t1_id, query=query, top_k=5)
@@ -342,10 +359,11 @@ async def run_rag_eval():
             ans_res = await rag_service.answer_question(session, tenant_id=t1_id, query=query, top_k=5)
             cited_ids = [cit["chunk_id"] for cit in ans_res.get("citations", []) if "chunk_id" in cit]
             if cited_ids:
-                all_valid = all(cid in [c1_id, c2_id, c3_id] for cid in cited_ids)
-                citations_correct.append(1.0 if all_valid else 0.0)
+                # The first citation must point at the document that holds the answer
+                first = ans_res["citations"][0]
+                citations_correct.append(1.0 if first.get("document_id") == doc_of_chunk[target_chunk_id] else 0.0)
             else:
-                citations_correct.append(1.0)
+                citations_correct.append(0.0)
 
         # 2. Out-of-domain / Unanswerable queries
         out_of_domain_queries = [
@@ -360,7 +378,7 @@ async def run_rag_eval():
         for ood_q in out_of_domain_queries:
             ans = await rag_service.answer_question(session, tenant_id=t1_id, query=ood_q, top_k=5)
             ans_text = ans.get("answer", "").lower()
-            if "not found" in ans_text or ans.get("confidence", 0.0) == 0.0 or ans.get("prompt_guard_flagged"):
+            if "not found" in ans_text or ans.get("prompt_guard_flagged"):
                 correct_not_found += 1
 
         # 3. Cross-Tenant Leakage Test (Tenant 2 querying Tenant 1 data)
@@ -534,7 +552,8 @@ async def run_evaluation():
     lines.append("# Sovereign UAE Document Intelligence Pipeline Evaluation Report")
     lines.append("")
     lines.append(f"**Evaluation Timestamp:** `{timestamp_str}`  ")
-    lines.append(f"**Execution Runtime:** Sovereign Air-Gapped Local Pipeline  ")
+    lines.append(f"**RAG embedding:** `{type(get_default_embedding_provider()).__name__}` · RAG figures come from a small fixed set of 16 questions  ")
+    lines.append("**Matching:** strict (whole value, case-insensitive). All documents are synthetic, so real-world accuracy will differ.  ")
     lines.append(f"**OCR Engine:** `{engine_name}`  ")
     lines.append(f"**Loaded Languages:** `{lang_str}`  ")
     lines.append(f"**Engine Available on Host:** `{is_available}`  ")
@@ -553,7 +572,7 @@ async def run_evaluation():
     lines.append(f"| **Average Extraction Confidence** | `{overall_avg_conf * 100:.1f}%` | `{clean_avg_conf * 100:.1f}%` | `{deg_avg_conf * 100:.1f}%` | Calibrated |")
     lines.append(f"| **Mean Latency / Doc** | `{avg_latency:.1f} ms` | - | - | < 2,500 ms |")
     lines.append(f"| **p95 Latency** | `{p95_latency:.1f} ms` | - | - | < 3,500 ms |")
-    lines.append(f"| **Outbound Network Egress** | `0 Bytes (Air-Gapped)` | `0 Bytes` | `0 Bytes` | Strictly 0 |")
+    lines.append("| **Outbound Network Egress** | not measured by this harness | - | - | 0 |")
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -561,11 +580,11 @@ async def run_evaluation():
     lines.append("")
     lines.append("| RAG Metric | Measured Result | Benchmark Standard | Evaluation Status |")
     lines.append("| :--- | :--- | :--- | :--- |")
-    lines.append(f"| **Recall@5 (Hybrid Vector + Lexical)** | **{rag_metrics['recall_at_5']:.1f}%** | ≥ 85.0% | PASSED |")
-    lines.append(f"| **Mean Reciprocal Rank (MRR)** | **{rag_metrics['mrr']:.3f}** | ≥ 0.700 | PASSED |")
-    lines.append(f"| **Citation Correctness** | **{rag_metrics['citation_correctness']:.1f}%** | 100.0% | PASSED (Strictly Grounded) |")
-    lines.append(f"| **Correct 'Not Found' Rate** | **{rag_metrics['correct_not_found_rate']:.1f}%** | ≥ 90.0% | PASSED (Hallucination Guard) |")
-    lines.append(f"| **Cross-Tenant Data Leakage** | **{rag_metrics['cross_tenant_leakage']:.1f}%** | Strictly 0.0% | VERIFIED SECURE |")
+    lines.append(f"| **Recall@5 (Hybrid Vector + Lexical)** | **{rag_metrics['recall_at_5']:.1f}%** | ≥ 85.0% | {verdict(rag_metrics['recall_at_5'] >= 85)} |")
+    lines.append(f"| **Mean Reciprocal Rank (MRR)** | **{rag_metrics['mrr']:.3f}** | ≥ 0.700 | {verdict(rag_metrics['mrr'] >= 0.7)} |")
+    lines.append(f"| **Citation Correctness** | **{rag_metrics['citation_correctness']:.1f}%** | 100.0% | {verdict(rag_metrics['citation_correctness'] >= 100)} |")
+    lines.append(f"| **Correct 'Not Found' Rate** | **{rag_metrics['correct_not_found_rate']:.1f}%** | ≥ 90.0% | {verdict(rag_metrics['correct_not_found_rate'] >= 90)} |")
+    lines.append(f"| **Cross-Tenant Data Leakage** | **{rag_metrics['cross_tenant_leakage']:.1f}%** | Strictly 0.0% | {verdict(rag_metrics['cross_tenant_leakage'] == 0)} |")
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -639,20 +658,15 @@ async def run_evaluation():
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 8. Verification and Integrity Guarantee")
+    lines.append("## 8. Scope")
     lines.append("")
-    lines.append("- **Raster Pixel Input Only:** No SVG source or vector markup passed.")
-    lines.append("- **Metadata Verification:** Verified `document_svg` chunk and `<svg` tags are absent from all test images.")
-    lines.append("- **Zero Mock Adapters:** `LocalOCRAdapter` runs in all product paths; missing engines fail loudly.")
-    lines.append("- **UAE Data Sovereignty:** Zero outbound network calls; all embeddings and RAG execute in-container.")
+    lines.append("- Inputs are raster PNGs; each is checked for SVG content and embedded answer keys.")
+    lines.append("- Extraction runs the same `LocalOCRAdapter` the product uses; no mock adapters.")
     lines.append("")
 
     report_text = "\n".join(lines)
 
     with open(REPORT_PATH, "w", encoding="utf-8") as f:
-        f.write(report_text)
-
-    with open(REPORT_PATH_LEGACY, "w", encoding="utf-8") as f:
         f.write(report_text)
 
     print(f"\nEvaluation Complete! Written to: {REPORT_PATH}")

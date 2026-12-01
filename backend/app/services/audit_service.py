@@ -50,8 +50,8 @@ async def log_audit_event(
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        ip_address=ip_address,
-        user_agent=user_agent,
+        ip_address=(ip_address or "")[:45] or None,
+        user_agent=(user_agent or "")[:255] or None,
         details=clean_details
     )
     db.add(audit_entry)

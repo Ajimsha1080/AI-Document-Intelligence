@@ -7,7 +7,7 @@ TASHKEEL_REGEX = re.compile(r"[\u064B-\u0652\u0653-\u0655\u0670\u06D6-\u06ED]")
 TATWEEL_REGEX = re.compile(r"\u0640")
 
 # Arabic-Indic to ASCII digits translation
-ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 def normalize_arabic_text(text: str) -> str:
     """
@@ -25,6 +25,9 @@ def normalize_arabic_text(text: str) -> str:
 
     # Normalize unicode composition
     t = unicodedata.normalize("NFKC", text)
+
+    # Remove invisible direction marks
+    t = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", t)
 
     # Remove tashkeel
     t = TASHKEEL_REGEX.sub("", t)

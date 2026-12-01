@@ -10,9 +10,9 @@ from app.schemas.document_type import (
     DocumentTypeCreate,
     DocumentTypeUpdate,
     DocumentTypeResponse,
-    DEFAULT_EMIRATES_ID_SCHEMA,
-    DEFAULT_TRADE_LICENSE_SCHEMA
+    STANDARD_TYPE_CODES
 )
+from app.services.document_type_service import ensure_default_document_types
 from app.services.audit_service import log_audit_event
 from app.api.deps import require_permission, AuthenticatedActor
 
@@ -25,13 +25,16 @@ async def list_document_types(
     db: AsyncSession = Depends(get_db)
 ):
     """Retrieve all document types configured for the current tenant."""
+    if await ensure_default_document_types(db, actor.tenant_id):
+        await db.commit()
     stmt = select(DocumentType).where(
         DocumentType.tenant_id == actor.tenant_id,
         DocumentType.is_active == True
-    )
+    ).order_by(DocumentType.created_at)
     result = await db.execute(stmt)
     return result.scalars().all()
 
+@router.post("", response_model=DocumentTypeResponse, include_in_schema=False)
 @router.post("/", response_model=DocumentTypeResponse)
 async def create_document_type(
     payload: DocumentTypeCreate,
@@ -46,19 +49,18 @@ async def create_document_type(
         DocumentType.code == payload.code
     )
     res = await db.execute(stmt)
-    if res.scalar_one_or_none():
+    doc_type = res.scalar_one_or_none()
+    if doc_type and doc_type.is_active:
         raise HTTPException(status_code=400, detail=f"Document type '{payload.code}' already exists for this tenant")
-
-    doc_type = DocumentType(
-        tenant_id=actor.tenant_id,
-        code=payload.code,
-        name_en=payload.name_en,
-        name_ar=payload.name_ar,
-        description=payload.description,
-        schema_definition=payload.schema_definition.model_dump(),
-        is_active=True
-    )
-    db.add(doc_type)
+    if not doc_type:
+        doc_type = DocumentType(tenant_id=actor.tenant_id, code=payload.code)
+        db.add(doc_type)
+    # A deactivated type with the same code is brought back with the new definition
+    doc_type.name_en = payload.name_en
+    doc_type.name_ar = payload.name_ar
+    doc_type.description = payload.description
+    doc_type.schema_definition = payload.schema_definition.model_dump()
+    doc_type.is_active = True
     await db.flush()
 
     client_ip = request.client.host if request.client else "unknown"
@@ -87,45 +89,8 @@ async def seed_standard_uae_document_types(
     actor: AuthenticatedActor = Depends(require_permission(Permission.SCHEMA_MANAGE)),
     db: AsyncSession = Depends(get_db)
 ):
-    """Seeds standard UAE Emirates ID and UAE Trade License schemas for the tenant."""
-    created = []
-    
-    defaults = [
-        {
-            "code": "emirates_id",
-            "name_en": "UAE Identity Card (Emirates ID)",
-            "name_ar": "بطاقة الهوية الإماراتية",
-            "description": "Federal Authority for Identity and Citizenship (ICP) National ID card",
-            "schema_definition": DEFAULT_EMIRATES_ID_SCHEMA.model_dump()
-        },
-        {
-            "code": "uae_trade_license",
-            "name_en": "UAE Commercial Trade License",
-            "name_ar": "رخصة تجارية في دولة الإمارات",
-            "description": "Department of Economy and Tourism (DET / DED / Freezones) commercial license",
-            "schema_definition": DEFAULT_TRADE_LICENSE_SCHEMA.model_dump()
-        }
-    ]
-
-    for item in defaults:
-        stmt = select(DocumentType).where(
-            DocumentType.tenant_id == actor.tenant_id,
-            DocumentType.code == item["code"]
-        )
-        res = await db.execute(stmt)
-        existing = res.scalar_one_or_none()
-        if not existing:
-            dt = DocumentType(
-                tenant_id=actor.tenant_id,
-                code=item["code"],
-                name_en=item["name_en"],
-                name_ar=item["name_ar"],
-                description=item["description"],
-                schema_definition=item["schema_definition"],
-                is_active=True
-            )
-            db.add(dt)
-            created.append(dt)
+    """Adds (or repairs) the standard Emirates ID, trade license and invoice types."""
+    created = await ensure_default_document_types(db, actor.tenant_id)
 
     if created:
         await db.flush()
@@ -183,7 +148,7 @@ async def update_document_type(
         dt.description = payload.description
     if payload.schema_definition is not None:
         dt.schema_definition = payload.schema_definition.model_dump()
-    if payload.is_active is not None:
+    if payload.is_active is not None and not (dt.code in STANDARD_TYPE_CODES and not payload.is_active):
         dt.is_active = payload.is_active
 
     client_ip = request.client.host if request.client else "unknown"
@@ -213,7 +178,7 @@ async def delete_document_type(
     actor: AuthenticatedActor = Depends(require_permission(Permission.SCHEMA_MANAGE)),
     db: AsyncSession = Depends(get_db)
 ):
-    """Deletes a document type schema for the caller's tenant."""
+    """Deactivates a custom document type. Standard types cannot be removed."""
     stmt = select(DocumentType).where(
         DocumentType.id == id,
         DocumentType.tenant_id == actor.tenant_id
@@ -222,6 +187,8 @@ async def delete_document_type(
     dt = res.scalar_one_or_none()
     if not dt:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document type not found")
+    if dt.code in STANDARD_TYPE_CODES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Standard document types cannot be deleted")
 
     client_ip = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")

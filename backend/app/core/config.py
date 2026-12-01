@@ -1,17 +1,22 @@
-from typing import List, Optional, Union
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Annotated, List, Optional, Union
+from urllib.parse import urlparse
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from pydantic import field_validator, model_validator
 import os
-import sys
+import json
+import secrets
 import logging
 
 _project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+_default_model_dir = os.path.join(_project_root, "backend", "data", "fastembed")
 _canonical_db_path = os.path.join(_project_root, "docsmvp.db").replace("\\", "/")
 
 logger = logging.getLogger("uae_compliance")
 
 DEFAULT_SECRET_KEY = "CHANGE_THIS_IN_PRODUCTION_generate_with_openssl_rand_hex_32"
-DEFAULT_ADMIN_PASSWORD = "AdminSecurePass2026!"
+# Published in earlier revisions of this repository. Kept only so it can be refused or rotated.
+LEAKED_ADMIN_PASSWORD = "AdminSecurePass2026!"
+PLACEHOLDER_MARKERS = ("change_this", "your_", "_here", "example", "placeholder")
 DEFAULT_S3_ACCESS_KEY = "minioadmin"
 DEFAULT_S3_SECRET_KEY = "minioadmin"
 
@@ -20,16 +25,20 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
     SEED_DEFAULTS: bool = False
+
+    # Passwordless demo workspace. Refused in production.
+    DEMO_MODE: bool = True
     
     # Security
     SECRET_KEY: str = DEFAULT_SECRET_KEY
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 43200  # 30 days session validity
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
     PLATFORM_ADMIN_API_KEY: Optional[str] = None
     WEBHOOK_SIGNING_SECRET: Optional[str] = None
     
     # CORS Configuration - Explicit origin list, strictly no wildcard '*' with credentials
-    ALLOWED_ORIGINS: List[str] = [
+    # Accepts a comma-separated string or a JSON list from the environment
+    ALLOWED_ORIGINS: Annotated[List[str], NoDecode] = [
         "http://localhost:3000",
         "http://localhost:3005",
         "http://localhost:3010",
@@ -45,7 +54,9 @@ class Settings(BaseSettings):
     ]
     
     # Login Rate Limiting & Account Lockout
-    LOGIN_MAX_FAILED_ATTEMPTS: int = 5
+    LOGIN_MAX_FAILED_ATTEMPTS: int = 5          # per IP + email
+    LOGIN_MAX_FAILED_PER_EMAIL: int = 25        # per email, all IPs
+    LOGIN_MAX_FAILED_PER_IP: int = 30           # per IP, all emails
     LOGIN_LOCKOUT_MINUTES: int = 15
 
     # UAE Compliance & Data Sovereignty
@@ -56,6 +67,11 @@ class Settings(BaseSettings):
     
     # Storage & Upload Limits
     MAX_UPLOAD_SIZE_MB: int = 25
+    MAX_UNCOMPRESSED_OFFICE_MB: int = 100
+    MAX_PDF_PAGES: int = 500
+    MAX_OCR_PAGES: int = 30
+    MAX_IMAGE_PIXELS: int = 60_000_000
+    MAX_RENDER_DIMENSION: int = 3000
     LOCAL_STORAGE_DIR: str = "./data/sovereign_storage"
     
     # Database
@@ -70,6 +86,20 @@ class Settings(BaseSettings):
     S3_SECRET_KEY: str = DEFAULT_S3_SECRET_KEY
     S3_BUCKET_NAME: str = "uae-documents"
     S3_REGION: str = "uae-central"
+    # "AES256" or "aws:kms". Leave empty for MinIO without a KMS, which rejects the header.
+    S3_SERVER_SIDE_ENCRYPTION: Optional[str] = None
+
+    # Webhooks: off unless enabled AND the target host is allowlisted
+    WEBHOOK_DISPATCH_ENABLED: bool = False
+    WEBHOOK_ALLOWED_HOSTS: str = ""
+
+    # Local RAG models
+    DOCS_EMBEDDING_MODEL: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    FASTEMBED_CACHE_DIR: Optional[str] = None
+    OLLAMA_HOST: str = "http://localhost:11434"
+    OLLAMA_ALLOWED_HOSTS: str = ""
+    DOCS_LLM_MODEL: str = "qwen2.5:3b"
+    OLLAMA_TIMEOUT_SECONDS: float = 60.0
     
     # Model Provider ("local" | "uae_in_region" | "mock")
     MODEL_PROVIDER_BACKEND: str = "local"
@@ -79,7 +109,8 @@ class Settings(BaseSettings):
     DEFAULT_TENANT_ID: str = "00000000-0000-0000-0000-000000000001"
     DEFAULT_TENANT_NAME: str = "Demo Bank (Sample)"
     DEFAULT_ADMIN_EMAIL: str = "admin@alhilal-demo.ae"
-    DEFAULT_ADMIN_PASSWORD: str = DEFAULT_ADMIN_PASSWORD
+    # None = a random password nobody knows; use demo mode to sign in
+    DEFAULT_ADMIN_PASSWORD: Optional[str] = None
     
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -92,7 +123,9 @@ class Settings(BaseSettings):
     @classmethod
     def parse_allowed_origins(cls, v: Union[str, List[str]]) -> List[str]:
         if isinstance(v, str):
-            origins = [origin.strip() for origin in v.split(",") if origin.strip()]
+            text = v.strip()
+            parsed = json.loads(text) if text.startswith("[") else text.split(",")
+            origins = [str(origin).strip() for origin in parsed if str(origin).strip()]
         else:
             origins = v
         # Ensure no wildcard '*' is permitted when credentials are used
@@ -101,20 +134,36 @@ class Settings(BaseSettings):
             logger.warning("CORS security: Wildcard '*' removed from ALLOWED_ORIGINS because credentials are enabled.")
         return sanitized if sanitized else ["http://localhost:3000", "http://localhost:3005"]
 
+    @field_validator(
+        "S3_SERVER_SIDE_ENCRYPTION", "FASTEMBED_CACHE_DIR", "PLATFORM_ADMIN_API_KEY",
+        "WEBHOOK_SIGNING_SECRET", "DEFAULT_ADMIN_PASSWORD", "S3_ENDPOINT_URL", mode="before",
+    )
+    @classmethod
+    def blank_is_unset(cls, v):
+        return None if isinstance(v, str) and not v.strip() else v
+
     @field_validator("IN_REGION_API_ENDPOINT")
     @classmethod
     def validate_in_region_endpoint(cls, v: Optional[str], info) -> Optional[str]:
         if not v:
             return v
-        # Ensure we do not inadvertently call standard non-UAE US/EU endpoints
-        forbidden_hosts = ["api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com"]
-        for forbidden in forbidden_hosts:
-            if forbidden in v.lower():
-                raise ValueError(
-                    f"UAE Compliance Violation: Outbound endpoint {v} is located outside UAE sovereign jurisdiction. "
-                    f"Cross-border transfer of document intelligence data is prohibited."
-                )
+        host = (urlparse(v).hostname or "").lower()
+        allowed_suffixes = (
+            "uaenorth.api.cognitive.azure.com",
+            "uaecentral.api.cognitive.azure.com",
+            "me-central-1.amazonaws.com",
+        )
+        is_local = host in {"localhost", "127.0.0.1", "::1"}
+        if not is_local and not any(host == x or host.endswith("." + x) for x in allowed_suffixes):
+            raise ValueError(f"UAE compliance violation: endpoint host '{host}' is not an approved in-country host.")
         return v
+
+    @model_validator(mode="after")
+    def use_downloaded_models(self) -> "Settings":
+        # Filled by scripts/download_models.py when running without Docker
+        if not self.FASTEMBED_CACHE_DIR and "FASTEMBED_CACHE_DIR" not in os.environ and os.path.isdir(_default_model_dir):
+            self.FASTEMBED_CACHE_DIR = _default_model_dir
+        return self
 
     @model_validator(mode="after")
     def validate_production_environment(self) -> "Settings":
@@ -135,8 +184,12 @@ class Settings(BaseSettings):
                 violations.append("SECRET_KEY is using a demo, development, or insecure key (min 32 chars required)")
             if not self.PLATFORM_ADMIN_API_KEY or len(self.PLATFORM_ADMIN_API_KEY.strip()) < 16:
                 violations.append("PLATFORM_ADMIN_API_KEY must be configured in production (min 16 chars)")
-            if self.DEFAULT_ADMIN_PASSWORD == DEFAULT_ADMIN_PASSWORD:
-                violations.append("DEFAULT_ADMIN_PASSWORD is still set to the default bootstrap password")
+            elif any(m in self.PLATFORM_ADMIN_API_KEY.lower() for m in PLACEHOLDER_MARKERS):
+                violations.append("PLATFORM_ADMIN_API_KEY is still the example placeholder")
+            if self.DEMO_MODE:
+                violations.append("DEMO_MODE must be false in production (it grants passwordless access)")
+            if self.DEFAULT_ADMIN_PASSWORD == LEAKED_ADMIN_PASSWORD:
+                violations.append("DEFAULT_ADMIN_PASSWORD is a publicly known password")
             if self.S3_ACCESS_KEY == DEFAULT_S3_ACCESS_KEY or self.S3_SECRET_KEY == DEFAULT_S3_SECRET_KEY:
                 violations.append("S3_ACCESS_KEY / S3_SECRET_KEY are using default 'minioadmin' credentials")
             if "sqlite" in self.DATABASE_URL.lower():
@@ -154,6 +207,10 @@ class Settings(BaseSettings):
                 )
                 logger.critical(msg)
                 raise RuntimeError(msg)
+        elif not self.SECRET_KEY or self.SECRET_KEY == DEFAULT_SECRET_KEY:
+            # Never sign with an empty or published key. Sessions reset on restart; the demo UI reconnects.
+            self.SECRET_KEY = secrets.token_hex(32)
+            logger.warning("SECRET_KEY not set: using a random key for this process.")
         return self
 
 settings = Settings()

@@ -2,10 +2,14 @@
 
 import React, { useState, useEffect } from "react";
 import { useApp } from "@/context/AppContext";
+import { AuditLogEntry } from "@/types";
 import { api } from "@/lib/api";
+import { csvCell, downloadBlob } from "@/lib/utils";
 import { Send, Eye, EyeOff, Search, Download, Trash2 } from "lucide-react";
 
-export function GovernanceScreen() {
+type GovernanceTab = "audit" | "team" | "apikeys" | "retention" | "webhooks";
+
+export function GovernanceScreen({ initialTab = "audit" }: { initialTab?: GovernanceTab }) {
   const {
     auditLogs,
     apiKeys,
@@ -22,22 +26,23 @@ export function GovernanceScreen() {
     userRole,
     showToast,
     users,
+    currentUser,
     addUser,
     deleteUser,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<"audit" | "team" | "apikeys" | "retention" | "webhooks">("audit");
+  const [activeTab, setActiveTab] = useState<GovernanceTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
   const [actionFilter, setActionFilter] = useState("all");
 
   // Retention state
-  const [sliderDays, setSliderDays] = useState(retentionDays || 90);
+  const [sliderDays, setSliderDays] = useState(retentionDays);
   const [isSavingRetention, setIsSavingRetention] = useState(false);
   const [isSweeping, setIsSweeping] = useState(false);
 
   // API Key state
   const [newKeyName, setNewKeyName] = useState("");
-  const [newKeyRole, setNewKeyRole] = useState<string>("reviewer");
+  const [newKeyRole, setNewKeyRole] = useState<string>("api_client");
   const [createdKeyValue, setCreatedKeyValue] = useState<string | null>(null);
 
   // Webhook state
@@ -73,16 +78,17 @@ export function GovernanceScreen() {
     setGeneratedPasswordNotice(pwd);
   };
 
-  const filteredLogs = auditLogs.filter((log) => {
-    const matchesSearch =
-      log.actorName?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      log.action?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      log.detailsEn?.toLowerCase().includes(searchQuery.toLowerCase());
-    if (actionFilter === "all") return matchesSearch;
-    return matchesSearch && log.action.toLowerCase().includes(actionFilter.toLowerCase());
-  });
+  const matchesFilters = (log: AuditLogEntry) => {
+    const text = searchQuery.toLowerCase();
+    const matchesSearch = [log.actorName, log.actorEmail, log.action, log.detailsEn, log.documentRef].some((v) =>
+      v?.toLowerCase().includes(text)
+    );
+    return matchesSearch && (actionFilter === "all" || log.action.toLowerCase().includes(actionFilter));
+  };
+  const filteredLogs = auditLogs.filter(matchesFilters);
 
   const handleSaveRetention = async () => {
+    if (sliderDays < retentionDays && !confirm(`Documents older than ${sliderDays} days will be permanently deleted at the next sweep. Continue?`)) return;
     setIsSavingRetention(true);
     try {
       await saveRetentionDays(sliderDays);
@@ -94,6 +100,7 @@ export function GovernanceScreen() {
   };
 
   const handleRunSweep = async () => {
+    if (!confirm(`Permanently delete every document older than ${retentionDays} days?`)) return;
     setIsSweeping(true);
     try {
       await runRetentionSweep();
@@ -117,7 +124,7 @@ export function GovernanceScreen() {
   };
 
   const handleRevokeKey = async (id: string) => {
-    if (confirm("Are you sure you want to revoke this API key?")) {
+    if (confirm("Revoke this API key? Systems using it will stop working.")) {
       try {
         await revokeApiKey(id);
       } catch {
@@ -166,33 +173,28 @@ export function GovernanceScreen() {
       setInviteName("");
       setInviteEmail("");
       setInvitePassword("");
+      setGeneratedPasswordNotice(null);
     } catch {
       // Toast handled in AppContext
     }
   };
 
-  const handleExportAuditCsv = () => {
-    const escapeCsv = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const rows = [
-      ["timestamp", "actor_email", "actor_role", "action", "details", "ip_address"],
-      ...filteredLogs.map((l) => [
-        l.timestamp || "",
-        l.actorEmail || "",
-        l.actorRole || "",
-        l.action || "",
-        l.detailsEn || "",
-        l.ipAddress || "",
-      ]),
-    ];
-    const csv = rows.map((r) => r.map(escapeCsv).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `sovereign_audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("info", "Audit CSV downloaded", "تم تنزيل سجل التدقيق بصيغة CSV");
+  const handleExportAuditCsv = async () => {
+    try {
+      // The whole log, not just what is on screen
+      const all = await api.audit.list(10000);
+      const rows = [
+        ["timestamp", "actor_email", "actor_role", "action", "details", "ip_address"],
+        ...all
+          .filter(matchesFilters)
+          .map((l) => [l.timestamp, l.actorEmail, l.actorRole, l.action, l.detailsEn, l.ipAddress || ""]),
+      ];
+      const csv = "\uFEFF" + rows.map((row) => row.map(csvCell).join(",")).join("\n");
+      downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8;" }), `audit_log_${new Date().toISOString().slice(0, 10)}.csv`);
+      showToast("info", "Audit CSV downloaded", "تم تنزيل سجل التدقيق بصيغة CSV");
+    } catch (err: any) {
+      showToast("error", err.message || "Export failed", "تعذر التصدير");
+    }
   };
 
   return (
@@ -203,7 +205,7 @@ export function GovernanceScreen() {
           Audit, Access & Retention
         </h1>
         <p className="text-xs text-zinc-500">
-          Who did what, who can do what, and how long sovereign data is preserved under UAE PDPL.
+          Who did what, who can do what, and how long documents are kept.
         </p>
       </div>
 
@@ -227,7 +229,7 @@ export function GovernanceScreen() {
           >
             <span>{t.label}</span>
             {t.count !== undefined && (
-              <span className="text-[10px] font-semibold text-zinc-400 bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.2 rounded-full">
+              <span className="text-[10px] font-semibold text-zinc-400 bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 rounded-full">
                 {t.count}
               </span>
             )}
@@ -246,7 +248,7 @@ export function GovernanceScreen() {
                 placeholder="Search audit trail by actor, action, doc..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg text-xs outline-hidden"
+                className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg text-xs outline-none"
               />
             </div>
 
@@ -254,7 +256,7 @@ export function GovernanceScreen() {
               <select
                 value={actionFilter}
                 onChange={(e) => setActionFilter(e.target.value)}
-                className="px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg text-xs text-zinc-600 dark:text-zinc-300 outline-hidden"
+                className="px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg text-xs text-zinc-600 dark:text-zinc-300 outline-none"
               >
                 <option value="all">All Actions</option>
                 <option value="upload">Uploads</option>
@@ -267,6 +269,7 @@ export function GovernanceScreen() {
                 <button
                   type="button"
                   onClick={togglePiiMasked}
+                  title="Default for exports by admins and reviewers. Viewers and API clients are always masked."
                   className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
                     piiMasked
                       ? "border-zinc-300 bg-zinc-100 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
@@ -274,7 +277,7 @@ export function GovernanceScreen() {
                   }`}
                 >
                   {piiMasked ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  <span>{piiMasked ? "PII Masked (Active)" : "PII Unmasked (Audited)"}</span>
+                  <span>{piiMasked ? "Exports masked by default" : "Exports unmasked by default"}</span>
                 </button>
               )}
 
@@ -311,7 +314,7 @@ export function GovernanceScreen() {
                   filteredLogs.map((log) => (
                     <tr key={log.id} className="hover:bg-zinc-50/60 dark:hover:bg-zinc-800/30">
                       <td className="p-3 font-medium text-zinc-400 whitespace-nowrap">
-                        {log.timestamp ? new Date(log.timestamp).toLocaleTimeString() : "Just now"}
+                        {log.timestamp ? new Date(log.timestamp).toLocaleString() : "–"}
                       </td>
                       <td className="p-3">
                         <div className="flex items-center gap-2">
@@ -337,7 +340,7 @@ export function GovernanceScreen() {
                         )}
                       </td>
                       <td className="p-3 font-medium text-zinc-400 text-[11px]">
-                        {log.ipAddress || "127.0.0.1"}
+                        {log.ipAddress || "–"}
                       </td>
                     </tr>
                   ))
@@ -377,7 +380,7 @@ export function GovernanceScreen() {
                     placeholder="Full name"
                     value={inviteName}
                     onChange={(e) => setInviteName(e.target.value)}
-                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden"
+                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none"
                   />
                 </div>
                 <div className="flex-1 min-w-[180px] flex flex-col gap-1">
@@ -387,7 +390,7 @@ export function GovernanceScreen() {
                     placeholder="user@organization.ae"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
-                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden"
+                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none"
                   />
                 </div>
                 <div className="flex-1 min-w-[180px] flex flex-col gap-1">
@@ -406,7 +409,7 @@ export function GovernanceScreen() {
                     placeholder="Min 8 characters"
                     value={invitePassword}
                     onChange={(e) => setInvitePassword(e.target.value)}
-                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden font-medium"
+                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none font-medium"
                   />
                 </div>
                 <div className="w-32 flex flex-col gap-1">
@@ -414,7 +417,7 @@ export function GovernanceScreen() {
                   <select
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as any)}
-                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden"
+                    className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none"
                   >
                     <option value="reviewer">Reviewer</option>
                     <option value="viewer">Viewer</option>
@@ -425,7 +428,7 @@ export function GovernanceScreen() {
                   type="submit"
                   className="px-4 py-2 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 rounded-lg text-xs font-semibold hover:opacity-90"
                 >
-                  + Invite Member
+                  + Add Member
                 </button>
               </form>
             </div>
@@ -453,15 +456,19 @@ export function GovernanceScreen() {
                       </span>
                     </td>
                     <td className="p-3">
-                      <span className="text-zinc-900 dark:text-zinc-100 font-semibold flex items-center gap-1">
-                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
-                        Active
+                      <span className={`font-semibold flex items-center gap-1 ${u.status === "active" ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-400"}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${u.status === "active" ? "bg-zinc-900 dark:bg-zinc-100" : "bg-zinc-300"}`} />
+                        {u.status === "active" ? "Active" : "Deactivated"}
                       </span>
                     </td>
                     <td className="p-3 text-end">
-                      {userRole === "admin" && u.role !== "admin" && (
+                      {userRole === "admin" && u.id !== currentUser?.id && u.status === "active" && (
                         <button
-                          onClick={() => deleteUser(u.id)}
+                          type="button"
+                          aria-label={`Deactivate ${u.name}`}
+                          onClick={() => {
+                            if (confirm(`Deactivate ${u.name}? They will lose access immediately.`)) deleteUser(u.id);
+                          }}
                           className="text-zinc-400 hover:text-rose-600 transition"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -488,7 +495,7 @@ export function GovernanceScreen() {
                   placeholder="e.g. Core Banking Integration"
                   value={newKeyName}
                   onChange={(e) => setNewKeyName(e.target.value)}
-                  className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden"
+                  className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none"
                 />
               </div>
               <div className="w-40 flex flex-col gap-1">
@@ -496,11 +503,11 @@ export function GovernanceScreen() {
                 <select
                   value={newKeyRole}
                   onChange={(e) => setNewKeyRole(e.target.value)}
-                  className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-hidden"
+                  className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 outline-none"
                 >
-                  <option value="reviewer">Reviewer</option>
-                  <option value="viewer">Viewer</option>
                   <option value="api_client">API Client</option>
+                  <option value="viewer">Viewer</option>
+                  <option value="reviewer">Reviewer (can approve)</option>
                 </select>
               </div>
               <button
@@ -545,11 +552,14 @@ export function GovernanceScreen() {
                       </span>
                     </td>
                     <td className="p-3">
-                      <span className="text-zinc-900 dark:text-zinc-100 font-semibold">Active</span>
+                      <span className={`font-semibold ${k.status === "active" ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-400"}`}>
+                        {k.status === "revoked" ? "Revoked" : k.expiresInDays === 0 ? "Expired" : k.expiresInDays === null ? "Active" : `Active · ${k.expiresInDays} days left`}
+                      </span>
                     </td>
                     <td className="p-3 text-end">
-                      {userRole === "admin" && (
+                      {userRole === "admin" && k.status === "active" && (
                         <button
+                          type="button"
                           onClick={() => handleRevokeKey(k.id)}
                           className="text-zinc-400 hover:text-rose-600 transition"
                         >
@@ -570,10 +580,10 @@ export function GovernanceScreen() {
         <section className="p-6 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col gap-6 shadow-xs max-w-2xl">
           <div className="flex flex-col gap-1">
             <h3 className="font-bold text-sm text-zinc-900 dark:text-zinc-100">
-              Sovereign Document Retention Window
+              Document retention
             </h3>
             <p className="text-xs text-zinc-500 leading-relaxed">
-              Define the legal preservation duration (1–3650 days). Documents older than this threshold are purged automatically by the daily sweeper, strictly scoped to the caller&apos;s tenant.
+              Documents older than this (1–3650 days) are permanently deleted by the daily sweep.
             </p>
           </div>
 
@@ -627,7 +637,7 @@ export function GovernanceScreen() {
               Approved Document Webhook Dispatcher
             </h3>
             <p className="text-xs text-zinc-500 leading-relaxed">
-              When documents are approved, signed payloads (HMAC-SHA256 via <code>WEBHOOK_SIGNING_SECRET</code>) are dispatched to notify your downstream KYC core.
+              Approved documents can be sent to your system as signed HTTPS requests (HMAC-SHA256). The server operator must enable delivery and allowlist the host.
             </p>
           </div>
 
@@ -635,9 +645,10 @@ export function GovernanceScreen() {
             <label className="text-xs font-semibold text-zinc-500">Webhook Target URL</label>
             <input
               type="text"
+              placeholder="https://hooks.your-company.ae/docintel"
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
-              className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 font-medium outline-hidden"
+              className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-950 font-medium outline-none"
             />
           </div>
 

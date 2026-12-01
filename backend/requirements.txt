@@ -21,3 +21,6 @@ pytesseract==0.3.13
 pypdfium2==5.15.2
 croniter==7.0.0
 fastembed==0.9.1
+arabic-reshaper==3.1.0
+python-bidi==0.6.12
+numpy==2.5.5

@@ -1,9 +1,27 @@
-from pydantic import BaseModel, Field, ConfigDict
+import re
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 
+RULE_NAMES = {"not_expired", "valid_eid_format", "valid_trn_format"}
+
+def normalize_rule(rule: Dict[str, Any]) -> Dict[str, Any]:
+    """Converts UI / legacy rule shapes into the {rule, field, enabled} shape the validator runs."""
+    name = rule.get("rule") or rule.get("rule_type") or rule.get("ruleType") or ""
+    field = rule.get("field") or rule.get("target_field") or rule.get("targetField") or ""
+    if name == "format_match":
+        if field in ("id_number", "emirates_id"):
+            name = "valid_eid_format"
+        elif field == "trn":
+            name = "valid_trn_format"
+    out = {"rule": name, "field": field, "enabled": bool(rule.get("enabled", True))}
+    for key in ("name_en", "name_ar"):
+        if rule.get(key):
+            out[key] = rule[key]
+    return out
+
 class FieldSchema(BaseModel):
-    key: str
+    key: str = Field(..., min_length=1, max_length=100)
     name_en: str
     name_ar: str
     data_type: str = "string"  # string, number, date, regex
@@ -12,10 +30,47 @@ class FieldSchema(BaseModel):
     validation_regex: Optional[str] = None
     options: Optional[List[str]] = None
 
+    @field_validator("validation_regex")
+    @classmethod
+    def _regex_compiles(cls, v):
+        if not v:
+            return None
+        if len(v) > 300:
+            raise ValueError("validation_regex is too long")
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"validation_regex is not a valid pattern: {e}")
+        return v
+
 class DocumentTypeSchema(BaseModel):
     version: str = "1.0"
-    fields: List[FieldSchema]
+    fields: List[FieldSchema] = Field(..., min_length=1)
     rules: Optional[List[Dict[str, Any]]] = None
+
+    @field_validator("rules")
+    @classmethod
+    def _canonical_rules(cls, v):
+        if not v:
+            return []
+        rules = [normalize_rule(r) for r in v]
+        for rule in rules:
+            if rule["rule"] not in RULE_NAMES:
+                raise ValueError(f"Unknown rule '{rule['rule']}'. Supported: {', '.join(sorted(RULE_NAMES))}")
+            if not rule["field"]:
+                raise ValueError(f"Rule '{rule['rule']}' needs a target field")
+        return rules
+
+class StoredDocumentTypeSchema(BaseModel):
+    """Read model: tolerant of rows saved before validation was tightened."""
+    version: str = "1.0"
+    fields: List[Dict[str, Any]] = Field(default_factory=list)
+    rules: List[Dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def _canonical_rules(cls, v):
+        return [r for r in (normalize_rule(x) for x in (v or [])) if r["rule"] in RULE_NAMES and r["field"]]
 
 class DocumentTypeBase(BaseModel):
     code: str = Field(..., min_length=2, max_length=64)
@@ -35,6 +90,7 @@ class DocumentTypeUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 class DocumentTypeResponse(DocumentTypeBase):
+    schema_definition: StoredDocumentTypeSchema
     id: str
     tenant_id: str
     is_active: bool
@@ -216,3 +272,28 @@ DEFAULT_COMMERCIAL_INVOICE_SCHEMA = DocumentTypeSchema(
         {"rule": "valid_trn_format", "field": "trn"}
     ]
 )
+
+DEFAULT_DOCUMENT_TYPES = [
+    {
+        "code": "emirates_id",
+        "name_en": "UAE Identity Card (Emirates ID)",
+        "name_ar": "بطاقة الهوية الإماراتية",
+        "description": "Federal Authority for Identity and Citizenship (ICP) National ID card",
+        "schema": DEFAULT_EMIRATES_ID_SCHEMA,
+    },
+    {
+        "code": "uae_trade_license",
+        "name_en": "UAE Commercial Trade License",
+        "name_ar": "رخصة تجارية في دولة الإمارات",
+        "description": "Department of Economy and Tourism (DET / DED / Freezones) commercial license",
+        "schema": DEFAULT_TRADE_LICENSE_SCHEMA,
+    },
+    {
+        "code": "commercial_invoice",
+        "name_en": "UAE Commercial Tax Invoice",
+        "name_ar": "فاتورة ضريبية تجارية",
+        "description": "Federal Tax Authority (FTA) compliant commercial invoice with TRN",
+        "schema": DEFAULT_COMMERCIAL_INVOICE_SCHEMA,
+    },
+]
+STANDARD_TYPE_CODES = {d["code"] for d in DEFAULT_DOCUMENT_TYPES}

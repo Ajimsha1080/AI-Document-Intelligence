@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useApp } from "@/context/AppContext";
 import { ExtractedField } from "@/types";
 import { api } from "@/lib/api";
+import { downloadBlob } from "@/lib/utils";
 import { ArrowLeft, CheckCircle2, AlertTriangle, RotateCw, Check, X, Download } from "lucide-react";
 
 export function ReviewWorkspaceScreen() {
@@ -20,14 +21,23 @@ export function ReviewWorkspaceScreen() {
     activeFieldKey,
     setActiveFieldKey,
     refreshDocuments,
+    reprocessDocument,
+    schemas,
+    isUploadModalOpen,
+    isCommandPaletteOpen,
   } = useApp();
+  const canReview = userRole === "admin" || userRole === "reviewer";
 
   const doc = documents.find((d) => d.id === selectedDocumentId) || documents[0];
 
   const [detailedDoc, setDetailedDoc] = useState<any>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState<boolean>(false);
   const [isForceModalOpen, setIsForceModalOpen] = useState<boolean>(false);
-  const [forceReason, setForceReason] = useState<string>("Manual verification confirmed valid");
+  const [forceReason, setForceReason] = useState<string>("");
+  const [isRejectModalOpen, setIsRejectModalOpen] = useState<boolean>(false);
+  const [rejectReason, setRejectReason] = useState<string>("");
+  const [newType, setNewType] = useState<string>("auto");
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editValue, setEditValue] = useState<string>("");
@@ -44,6 +54,11 @@ export function ReviewWorkspaceScreen() {
     setCurrentPage(1);
     setRotation(0);
     setEditingKey(null);
+    setIsForceModalOpen(false);
+    setIsRejectModalOpen(false);
+    setForceReason("");
+    setRejectReason("");
+    setNewType("auto");
   }, [doc?.id]);
 
   // Fetch full document details (fields, validation results, pages)
@@ -68,7 +83,8 @@ export function ReviewWorkspaceScreen() {
     return () => {
       isMounted = false;
     };
-  }, [doc?.id]);
+    // Reload when the pipeline or another reviewer changes the document
+  }, [doc?.id, doc?.status, doc?.processedAt]);
 
   const currentDoc = (detailedDoc && detailedDoc.id === doc?.id) ? detailedDoc : doc;
   const totalPages = Math.max(1, currentDoc?.pageCount || 1);
@@ -99,8 +115,9 @@ export function ReviewWorkspaceScreen() {
     let activeUrl: string | null = null;
     let isMounted = true;
     setIsLoadingFile(true);
+    setPreviewError(null);
 
-    api.documents.getFileBlobUrl(doc.id, currentPage)
+    api.documents.getPreviewBlobUrl(doc.id, currentPage)
       .then((url) => {
         if (!isMounted) {
           URL.revokeObjectURL(url);
@@ -110,8 +127,10 @@ export function ReviewWorkspaceScreen() {
         setBlobUrl(url);
       })
       .catch((err) => {
-        console.warn("Could not load preview blob:", err);
-        if (isMounted) setBlobUrl(null);
+        if (isMounted) {
+          setBlobUrl(null);
+          setPreviewError(err.message || null);
+        }
       })
       .finally(() => {
         if (isMounted) setIsLoadingFile(false);
@@ -167,7 +186,7 @@ export function ReviewWorkspaceScreen() {
   // Real validation results from detailed document
   const validationResults = currentDoc?.validationResults || (currentDoc?.validationErrors || []).map((e: any) => ({
     id: e.id,
-    ruleName: e.fieldKey || "Validation Check",
+    ruleName: e.ruleName || "Validation Check",
     passed: false,
     severity: e.severity,
     message: e.messageEn,
@@ -180,9 +199,13 @@ export function ReviewWorkspaceScreen() {
     (currentDoc?.validationErrors || []).some((e: any) => e.severity === "error" && !e.isResolved);
 
   const isApproved = currentDoc?.status === "approved";
-  const isRejected = currentDoc?.status === "rejected" || currentDoc?.status === "failed";
+  const isRejected = currentDoc?.status === "rejected";
+  const isFailed = currentDoc?.status === "failed";
   const isProcessing = currentDoc?.status === "processing" || currentDoc?.status === "queued";
-  const canApprove = (userRole === "admin" || !hasFailedErrors) && !isApproved && !isProcessing && !isRejected;
+  const canApprove = canReview && (userRole === "admin" || !hasFailedErrors) && currentDoc?.status === "needs_review";
+  const canReject = canReview && (currentDoc?.status === "needs_review" || isApproved);
+  const canEdit = canReview && currentDoc?.status === "needs_review";
+  const canReprocess = canReview && (currentDoc?.status === "needs_review" || isFailed || isRejected);
 
   const handleApprove = useCallback(async (forceOverride = false) => {
     if (!currentDoc?.id) return;
@@ -192,10 +215,7 @@ export function ReviewWorkspaceScreen() {
       return;
     }
 
-    if (isRejected) {
-      showToast("error", "Rejected documents cannot be approved.", "لا يمكن اعتماد مستند مرفوض");
-      return;
-    }
+    if (currentDoc.status !== "needs_review") return;
 
     if (hasFailedErrors && !forceOverride) {
       if (userRole === "admin") {
@@ -218,7 +238,7 @@ export function ReviewWorkspaceScreen() {
       } catch {}
 
       // Go to next review doc if available
-      if (currentIndex < needsReviewList.length - 1) {
+      if (currentIndex >= 0 && currentIndex < needsReviewList.length - 1) {
         setSelectedDocumentId(needsReviewList[currentIndex + 1].id);
       }
     } catch {
@@ -226,18 +246,19 @@ export function ReviewWorkspaceScreen() {
     } finally {
       setIsApproving(false);
     }
-  }, [currentDoc?.id, isProcessing, isRejected, hasFailedErrors, userRole, approveDocument, forceReason, currentIndex, needsReviewList, setSelectedDocumentId, showToast]);
+  }, [currentDoc?.id, currentDoc?.status, isProcessing, hasFailedErrors, userRole, approveDocument, forceReason, currentIndex, needsReviewList, setSelectedDocumentId, showToast]);
 
   const handleReject = useCallback(async () => {
-    if (!currentDoc?.id || isProcessing || isRejected) return;
+    if (!currentDoc?.id || !canReject) return;
     setIsRejecting(true);
     try {
-      await rejectDocument(currentDoc.id);
+      await rejectDocument(currentDoc.id, rejectReason.trim());
+      setIsRejectModalOpen(false);
       try {
         const fullDoc = await api.documents.get(currentDoc.id);
         if (fullDoc) setDetailedDoc(fullDoc);
       } catch {}
-      if (currentIndex < needsReviewList.length - 1) {
+      if (currentIndex >= 0 && currentIndex < needsReviewList.length - 1) {
         setSelectedDocumentId(needsReviewList[currentIndex + 1].id);
       }
     } catch {
@@ -245,12 +266,12 @@ export function ReviewWorkspaceScreen() {
     } finally {
       setIsRejecting(false);
     }
-  }, [currentDoc?.id, isProcessing, isRejected, rejectDocument, currentIndex, needsReviewList, setSelectedDocumentId]);
+  }, [currentDoc?.id, canReject, rejectReason, rejectDocument, currentIndex, needsReviewList, setSelectedDocumentId]);
 
   // Wire review workspace hotkeys (A Approve, R Reject, E Edit)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isForceModalOpen || editingKey || !currentDoc) return;
+      if (isForceModalOpen || isRejectModalOpen || isUploadModalOpen || isCommandPaletteOpen || editingKey || !currentDoc) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
@@ -267,10 +288,10 @@ export function ReviewWorkspaceScreen() {
       } else if (key === "a" && canApprove && !isApproving) {
         e.preventDefault();
         handleApprove(false);
-      } else if (key === "r" && !isProcessing && !isRejected && !isRejecting) {
+      } else if (key === "r" && canReject && !isRejecting) {
         e.preventDefault();
-        handleReject();
-      } else if (key === "e" && (currentDoc.fields || []).length > 0) {
+        setIsRejectModalOpen(true);
+      } else if (key === "e" && canEdit && (currentDoc.fields || []).length > 0) {
         e.preventDefault();
         const activeField =
           currentDoc.fields.find((f: any) => f.key === activeFieldKey) || currentDoc.fields[0];
@@ -279,7 +300,26 @@ export function ReviewWorkspaceScreen() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isForceModalOpen, editingKey, currentDoc, totalPages, canApprove, isApproving, isProcessing, isRejected, isRejecting, activeFieldKey, handleApprove, handleReject, startEdit]);
+  }, [isForceModalOpen, isRejectModalOpen, isUploadModalOpen, isCommandPaletteOpen, editingKey, currentDoc, totalPages, canApprove, canReject, canEdit, isApproving, isRejecting, activeFieldKey, handleApprove, startEdit]);
+
+  const handleReprocess = async () => {
+    if (!currentDoc?.id) return;
+    try {
+      await reprocessDocument(currentDoc.id, newType);
+      const fullDoc = await api.documents.get(currentDoc.id);
+      if (fullDoc) setDetailedDoc(fullDoc);
+    } catch {
+      // Toast handled in AppContext
+    }
+  };
+
+  const handleExport = async (format: "csv" | "json") => {
+    try {
+      downloadBlob(await api.documents.export(currentDoc.id, format), `${currentDoc.referenceNumber}.${format}`);
+    } catch (err: any) {
+      showToast("error", err.message || "Export failed", "تعذر التصدير");
+    }
+  };
 
   if (!doc) {
     return (
@@ -321,7 +361,7 @@ export function ReviewWorkspaceScreen() {
                 : "bg-zinc-100 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-300"
             }`}
           >
-            {currentDoc.status.replace("_", " ")}
+            {currentDoc.status.replace(/_/g, " ")}
           </span>
         </div>
 
@@ -410,33 +450,46 @@ export function ReviewWorkspaceScreen() {
               >
                 Fit
               </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const rawUrl = await api.documents.getRawFileBlobUrl(currentDoc.id);
-                    const a = document.createElement("a");
-                    a.href = rawUrl;
-                    a.download = currentDoc.fileName || "document";
-                    a.click();
-                    URL.revokeObjectURL(rawUrl);
-                  } catch {
-                    showToast("error", "Failed to download original file", "تعذر تنزيل الملف الأصلي");
-                  }
-                }}
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
-                title="Download original file"
-              >
-                <Download className="w-3 h-3" />
-                <span>Original</span>
-              </button>
+              {canReview && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const rawUrl = await api.documents.getRawFileBlobUrl(currentDoc.id);
+                      const a = document.createElement("a");
+                      a.href = rawUrl;
+                      a.download = currentDoc.fileName || "document";
+                      a.click();
+                      setTimeout(() => URL.revokeObjectURL(rawUrl), 1000);
+                    } catch {
+                      showToast("error", "Failed to download original file", "تعذر تنزيل الملف الأصلي");
+                    }
+                  }}
+                  className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
+                  title="Download original file"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Original</span>
+                </button>
+              )}
+              {(["csv", "json"] as const).map((format) => (
+                <button
+                  key={format}
+                  type="button"
+                  onClick={() => handleExport(format)}
+                  className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 uppercase cursor-pointer"
+                  title={`Export extracted fields as ${format.toUpperCase()}`}
+                >
+                  {format}
+                </button>
+              ))}
             </div>
           </div>
 
           {/* Canvas Area with Real Document & Bounding Boxes */}
           <div className="flex-1 p-6 flex items-center justify-center overflow-auto min-h-[440px] bg-zinc-50/50 dark:bg-zinc-950/40">
             {isLoadingFile ? (
-              <div className="text-xs text-zinc-400 animate-pulse">Loading sovereign document...</div>
+              <div className="text-xs text-zinc-400 animate-pulse">Loading document...</div>
             ) : blobUrl ? (
               <div
                 style={{ transform: `rotate(${rotation}deg)` }}
@@ -467,9 +520,11 @@ export function ReviewWorkspaceScreen() {
                         width: `${field.bbox.width}%`,
                         height: `${field.bbox.height}%`,
                       }}
-                      className={`cursor-pointer transition border rounded-xs ${
+                      className={`cursor-pointer transition border rounded-sm ${
                         isSelected
-                          ? "border-2 border-zinc-900 bg-zinc-900/20 ring-2 ring-zinc-900/30 z-20 dark:border-zinc-100 dark:bg-zinc-100/20"
+                          ? "border-2 border-zinc-900 bg-zinc-900/20 ring-2 ring-zinc-900/30 z-20"
+                          : field.confidence < 0.85
+                          ? "border-2 border-dashed border-amber-500 bg-amber-500/10 z-10"
                           : "border border-zinc-400/80 bg-zinc-400/10 hover:bg-zinc-400/25 z-10"
                       }`}
                       title={`${field.nameEn}: ${field.value || "Not found"}`}
@@ -479,7 +534,7 @@ export function ReviewWorkspaceScreen() {
               </div>
             ) : (
               <div className="text-xs text-zinc-400 p-8 border border-dashed border-zinc-300 dark:border-zinc-700 rounded-xl text-center">
-                <span>Preview unavailable for this document.</span>
+                <span>{previewError || "Preview unavailable for this document."}</span>
               </div>
             )}
           </div>
@@ -487,15 +542,15 @@ export function ReviewWorkspaceScreen() {
           {/* Canvas Legend */}
           <div className="p-3 bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-4 text-xs text-zinc-500">
             <span className="flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs border-2 border-zinc-900 dark:border-white" />
+              <span className="w-3 h-3 rounded-sm border-2 border-zinc-900 dark:border-white" />
               Selected field
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs border-2 border-dashed border-amber-500" />
+              <span className="w-3 h-3 rounded-sm border-2 border-dashed border-amber-500" />
               Needs attention
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs border border-zinc-400" />
+              <span className="w-3 h-3 rounded-sm border border-zinc-400" />
               Read confidently
             </span>
           </div>
@@ -507,12 +562,17 @@ export function ReviewWorkspaceScreen() {
           {isProcessing ? (
             <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
               <RotateCw className="w-4 h-4 animate-spin shrink-0 text-zinc-900 dark:text-zinc-100" />
-              <span>Pipeline running: OCR extraction and validation checks in progress...</span>
+              <span>Reading the document and running checks...</span>
             </div>
           ) : isRejected ? (
             <div className="m-4 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center gap-2 text-rose-900 dark:text-rose-200 text-xs font-semibold">
               <X className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-              <span>Document rejected and locked in the sovereign audit trail.</span>
+              <span>This document was rejected. You can reprocess it to review it again.</span>
+            </div>
+          ) : isFailed ? (
+            <div className="m-4 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center gap-2 text-rose-900 dark:text-rose-200 text-xs font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Processing failed. Try reprocessing the document.</span>
             </div>
           ) : hasFailedErrors ? (
             <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col gap-2.5">
@@ -525,14 +585,14 @@ export function ReviewWorkspaceScreen() {
                   <div className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 space-y-1">
                     {(failedErrorChecks.length > 0 ? failedErrorChecks : (currentDoc.validationErrors || [])).map((err: any, i: number) => (
                       <p key={i} className="leading-relaxed">
-                        • {err.message || err.messageEn || err.fieldKey || err.ruleName}
+                        • {err.message || err.messageEn || err.ruleName}
                       </p>
                     ))}
                   </div>
                 </div>
               </div>
               <div className="flex items-center gap-2 pt-1">
-                {currentDoc.fields?.find((f: any) => f.key === "id_number") && (
+                {canEdit && currentDoc.fields?.find((f: any) => f.key === "id_number") && (
                   <button
                     type="button"
                     onClick={() => {
@@ -549,20 +609,20 @@ export function ReviewWorkspaceScreen() {
           ) : isApproved ? (
             <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
               <CheckCircle2 className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-              <span>Approved · Webhook dispatched & logged into sovereign audit trail.</span>
+              <span>Approved and recorded in the audit log.</span>
             </div>
           ) : null}
 
           {/* Fields List */}
           <div className="px-4 py-2 border-b border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between text-xs">
             <span className="font-bold text-zinc-900 dark:text-zinc-100">Extracted Fields</span>
-            <span className="text-zinc-400 text-[11px]">Click to highlight & edit</span>
+            <span className="text-zinc-400 text-[11px]">{canEdit ? "Click to highlight and edit" : "Click to highlight"}</span>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 divide-y divide-zinc-100 dark:divide-zinc-800/60">
             {isLoadingDetails && !detailedDoc ? (
               <div className="p-8 text-center text-xs text-zinc-400 animate-pulse">
-                Loading sovereign field extractions...
+                Loading fields...
               </div>
             ) : (currentDoc.fields || []).length === 0 ? (
               <div className="p-8 text-center text-xs text-zinc-400">
@@ -577,7 +637,10 @@ export function ReviewWorkspaceScreen() {
               return (
                 <div
                   key={field.id}
-                  onClick={() => setActiveFieldKey(field.key)}
+                  onClick={() => {
+                    setActiveFieldKey(field.key);
+                    if (field.bbox && field.page) setCurrentPage(field.page);
+                  }}
                   className={`p-3 rounded-xl transition cursor-pointer flex flex-col gap-1.5 ${
                     isSelected
                       ? "bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-900 dark:border-white shadow-xs"
@@ -606,7 +669,14 @@ export function ReviewWorkspaceScreen() {
                         autoFocus
                         value={editValue}
                         onChange={(e) => setEditValue(e.target.value)}
-                        className="flex-1 px-2.5 py-1 text-xs border border-zinc-300 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-900 outline-hidden focus:ring-1 focus:ring-zinc-900 font-medium"
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") saveEdit(field.key);
+                          if (e.key === "Escape") setEditingKey(null);
+                        }}
+                        maxLength={1000}
+                        dir="auto"
+                        aria-label={field.nameEn}
+                        className="flex-1 px-2.5 py-1 text-xs border border-zinc-300 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-900 outline-none focus:ring-1 focus:ring-zinc-900 font-medium"
                       />
                       <button
                         type="button"
@@ -628,16 +698,18 @@ export function ReviewWorkspaceScreen() {
                       <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">
                         {field.value || <span className="text-zinc-400 italic text-xs">Not found</span>}
                       </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          startEdit(field);
-                        }}
-                        className="text-[11px] text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 font-medium"
-                      >
-                        Edit
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startEdit(field);
+                          }}
+                          className="text-[11px] text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 font-medium"
+                        >
+                          Edit
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -679,13 +751,41 @@ export function ReviewWorkspaceScreen() {
             )}
           </div>
 
+          {canReprocess && (
+            <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-2 text-xs">
+              <select
+                aria-label="Document type"
+                value={newType}
+                onChange={(e) => setNewType(e.target.value)}
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+              >
+                <option value="auto">Detect type automatically</option>
+                {schemas.map((t) => (
+                  <option key={t.code} value={t.code}>
+                    {t.nameEn}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleReprocess}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+                title="Reads the document again and replaces the fields, including corrections"
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>Reprocess</span>
+              </button>
+            </div>
+          )}
+
           {/* Action Footer (Approve / Reject Buttons) */}
+          {canReview && (
           <div className="p-4 bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 flex flex-col gap-2.5">
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleReject}
-                disabled={isRejecting || isProcessing || isRejected}
+                onClick={() => setIsRejectModalOpen(true)}
+                disabled={isRejecting || !canReject}
                 className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 font-semibold text-xs transition disabled:opacity-50 cursor-pointer"
               >
                 {isRejected ? "Rejected" : "Reject Document"}
@@ -707,23 +807,61 @@ export function ReviewWorkspaceScreen() {
                 {isProcessing ? (
                   <>
                     <RotateCw className="w-4 h-4 animate-spin" />
-                    <span>Processing Pipeline...</span>
+                    <span>Processing...</span>
                   </>
                 ) : (
                   <>
                     <Check className="w-4 h-4" />
-                    <span>{isApproved ? "Approved" : isRejected ? "Rejected" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
+                    <span>{isApproved ? "Approved" : isRejected ? "Rejected" : isFailed ? "Processing failed" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
                   </>
                 )}
               </button>
             </div>
             <div className="flex items-center justify-between text-[10px] text-zinc-400 font-medium">
               <span>Hotkeys: <strong>A</strong> Approve · <strong>R</strong> Reject · <strong>E</strong> Edit</span>
-              <span>Sovereign Enforced</span>
             </div>
           </div>
+          )}
         </section>
       </div>
+
+      {isRejectModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" onClick={() => setIsRejectModalOpen(false)}>
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="Reject document"
+            className="w-full max-w-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-2xl p-6 text-zinc-900 dark:text-zinc-100 flex flex-col gap-4"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleReject();
+            }}
+          >
+            <h2 className="font-bold text-base">Reject this document?</h2>
+            <label className="flex flex-col gap-1.5 text-xs font-semibold">
+              Reason
+              <input
+                autoFocus
+                required
+                maxLength={500}
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                placeholder="e.g. Expired document"
+                className="w-full px-3 py-2 text-xs font-normal border border-zinc-300 dark:border-zinc-700 rounded-lg bg-zinc-50 dark:bg-zinc-800"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2.5">
+              <button type="button" onClick={() => setIsRejectModalOpen(false)} className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-xs font-semibold">
+                Cancel
+              </button>
+              <button type="submit" disabled={isRejecting || !rejectReason.trim()} className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold disabled:opacity-50">
+                {isRejecting ? "Rejecting..." : "Reject"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Admin Force Approval Modal */}
       {isForceModalOpen && (
@@ -750,7 +888,7 @@ export function ReviewWorkspaceScreen() {
             </div>
 
             <p className="text-xs text-zinc-500 leading-relaxed">
-              This document has {failedErrorChecks.length || 1} unresolved error validation check(s). As an administrator, you can override validation and approve this document. This action will be permanently logged in the sovereign audit trail.
+              This document has {failedErrorChecks.length || 1} unresolved error validation check(s). As an administrator, you can override validation and approve this document. This action is recorded in the audit log.
             </p>
 
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 space-y-1">
@@ -760,7 +898,7 @@ export function ReviewWorkspaceScreen() {
               {(failedErrorChecks.length > 0 ? failedErrorChecks : (currentDoc.validationErrors || [])).map((chk: any, idx: number) => (
                 <div key={idx} className="flex items-start gap-1.5 text-[11px]">
                   <span className="font-bold">•</span>
-                  <span>{chk.ruleName || chk.fieldKey || "Validation Check"}: {chk.message || chk.messageEn || "Failed rule check"}</span>
+                  <span>{chk.ruleName || "Validation Check"}: {chk.message || chk.messageEn || "Failed rule check"}</span>
                 </div>
               ))}
             </div>
@@ -774,7 +912,7 @@ export function ReviewWorkspaceScreen() {
                 value={forceReason}
                 onChange={(e) => setForceReason(e.target.value)}
                 placeholder="e.g. Manual verification confirmed valid"
-                className="w-full px-3 py-2 text-xs border border-zinc-300 dark:border-zinc-700 rounded-lg bg-zinc-50 dark:bg-zinc-800 focus:outline-hidden focus:ring-1 focus:ring-zinc-900 dark:focus:ring-zinc-100"
+                className="w-full px-3 py-2 text-xs border border-zinc-300 dark:border-zinc-700 rounded-lg bg-zinc-50 dark:bg-zinc-800 focus:outline-none focus:ring-1 focus:ring-zinc-900 dark:focus:ring-zinc-100"
               />
             </div>
 

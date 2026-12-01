@@ -70,7 +70,8 @@ def main():
     queue = Queue("document_pipeline", connection=conn)
     worker = Worker([queue], connection=conn)
     logger.info("Starting Sovereign Document Intelligence RQ Worker on 'document_pipeline' queue...")
-    worker.work()
+    # with_scheduler is required: delayed retries sit in the scheduled registry otherwise
+    worker.work(with_scheduler=True)
 
 if __name__ == "__main__":
     main()

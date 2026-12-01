@@ -31,18 +31,9 @@ export interface ExtractedField {
   validationError?: string;
 }
 
-export interface TableRowItem {
-  id: string;
-  itemDescription: string;
-  quantity: number;
-  unitPriceAED: number;
-  vatRate: number; // e.g. 0.05
-  lineTotalAED: number;
-}
-
 export interface ValidationErrorItem {
   id: string;
-  fieldKey?: string;
+  ruleName?: string;
   severity: "error" | "warning";
   messageEn: string;
   messageAr: string;
@@ -72,10 +63,8 @@ export interface DocumentItem {
   fileSizeKB: number;
   pageCount: number;
   fields: ExtractedField[];
-  tableData?: TableRowItem[];
   validationErrors: ValidationErrorItem[];
   validationResults?: DocumentValidationResult[];
-  previewUrl: string; // SVG or simulated document
   extractedLanguage: "ara" | "eng" | "mixed";
 }
 
@@ -95,9 +84,8 @@ export interface ValidationRuleDefinition {
   id: string;
   nameEn: string;
   nameAr: string;
-  ruleType: "not_expired" | "format_match" | "totals_match" | "required_field";
+  ruleType: "not_expired" | "valid_eid_format" | "valid_trn_format";
   targetField: string;
-  severity: "error" | "warning";
   enabled: boolean;
 }
 
@@ -138,7 +126,6 @@ export interface SystemUser {
   email: string;
   role: "admin" | "reviewer" | "viewer" | "api_client";
   status: "active" | "invited" | "deactivated";
-  lastLogin: string;
 }
 
 export interface ApiKeyItem {
@@ -147,6 +134,6 @@ export interface ApiKeyItem {
   prefix: string;
   role: string;
   createdDate: string;
-  expiresInDays: number;
+  expiresInDays: number | null;
   status: "active" | "revoked";
 }

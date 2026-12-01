@@ -18,7 +18,7 @@ export function WelcomeScreen() {
           Getting started with DocIntel
         </h1>
         <p className="text-sm text-zinc-500 max-w-2xl leading-relaxed">
-          The sovereign Document Intelligence platform for UAE Banking, Trade, and Insurance. Follow the quickstart steps below to test extraction, human-in-the-loop review, and sovereign RAG.
+          Document intelligence for UAE banking, trade and insurance. Follow these steps to try extraction, review and questions.
         </p>
       </div>
 
@@ -50,7 +50,7 @@ export function WelcomeScreen() {
           </div>
           <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100">Inspect & Correct</h3>
           <p className="text-xs text-zinc-500 leading-relaxed">
-            Test the human-in-the-loop review workspace. Review Luhn checksum validation warnings, accept one-click check digit fixes, and test approval rules.
+            Test the human-in-the-loop review workspace. See check-digit warnings, correct fields, and test approval rules.
           </p>
           <button
             type="button"
@@ -67,16 +67,16 @@ export function WelcomeScreen() {
             <span className="text-xs font-bold text-zinc-400">03 · QUERY</span>
             <span className="w-2 h-2 rounded-full bg-blue-500" />
           </div>
-          <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100">Ask Documents (Sovereign RAG)</h3>
+          <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100">Ask documents</h3>
           <p className="text-xs text-zinc-500 leading-relaxed">
-            Ask natural language questions across all approved tenant documents. Every claim is strictly grounded in verified chunks with zero external API calls.
+            Ask natural language questions across all approved tenant documents. Answers cite their sources and use the local model only.
           </p>
           <button
             type="button"
             onClick={() => setCurrentScreen("ask")}
             className="mt-auto py-2 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 text-xs font-semibold hover:bg-zinc-50 dark:hover:bg-zinc-800 transition flex items-center justify-between"
           >
-            <span>Open Ask Pro</span>
+            <span>Open Ask</span>
             <Sparkles className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100" />
           </button>
         </div>
@@ -86,9 +86,9 @@ export function WelcomeScreen() {
             <span className="text-xs font-bold text-zinc-400">04 · GOVERN</span>
             <span className="w-2 h-2 rounded-full bg-purple-500" />
           </div>
-          <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100">Audit & Sovereign Retention</h3>
+          <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100">Audit & retention</h3>
           <p className="text-xs text-zinc-500 leading-relaxed">
-            Configure tenant-scoped retention policies (1–3650 days), trigger caller-tenant sweeps, unmask PII with immutable audit trails, and manage API keys.
+            Set retention (1–3650 days), see the append-only audit log, and manage API keys.
           </p>
           <button
             type="button"
@@ -109,15 +109,15 @@ export function WelcomeScreen() {
           </div>
           <div>
             <h4 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-              UAE Sovereign Data Guarantee (Federal Decree-Law No. 45/2021)
+              Local processing
             </h4>
             <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-              Zero outbound network egress. Local Tesseract OCR + local FastEmbed + local Ollama backend.
+              Tesseract OCR, FastEmbed search and Ollama run on your own servers.
             </p>
           </div>
         </div>
         <span className="px-3 py-1 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 text-xs rounded-full border border-zinc-300 dark:border-zinc-700 font-semibold whitespace-nowrap">
-          UAE North Sovereign Zone
+          Demo workspace
         </span>
       </div>
     </div>

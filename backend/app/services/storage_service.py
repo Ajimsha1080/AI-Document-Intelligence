@@ -41,7 +41,7 @@ class StorageService:
     """
     Sovereign S3-compatible Object Storage Service with air-gapped local fallback.
     Enforces in-country tenant isolation paths: {tenant_id}/{document_id}/{filename}.
-    Applies server-side encryption (AES256) where supported.
+    Applies server-side encryption when S3_SERVER_SIDE_ENCRYPTION is set.
     Connects lazily with retries; strictly enforces in-country storage when enabled.
     """
     def __init__(self):
@@ -50,7 +50,7 @@ class StorageService:
 
     def _get_s3(self):
         """Lazily initializes and returns S3 client with retry mechanism."""
-        if self._s3_initialized and self._s3_client:
+        if self._s3_client:
             return self._s3_client
 
         if not settings.S3_ENDPOINT_URL or not settings.S3_BUCKET_NAME:
@@ -108,12 +108,15 @@ class StorageService:
         s3 = self._get_s3()
         if s3:
             try:
+                extra = {}
+                if settings.S3_SERVER_SIDE_ENCRYPTION:
+                    extra["ServerSideEncryption"] = settings.S3_SERVER_SIDE_ENCRYPTION
                 s3.put_object(
                     Bucket=settings.S3_BUCKET_NAME,
                     Key=storage_key,
                     Body=content,
                     ContentType=mime_type,
-                    ServerSideEncryption="AES256"
+                    **extra
                 )
                 return f"s3://{settings.S3_BUCKET_NAME}/{storage_key}"
             except Exception as e:
@@ -128,6 +131,18 @@ class StorageService:
         with open(local_path, "wb") as f:
             f.write(content)
         return local_path
+
+    def check(self) -> None:
+        """Raises when storage cannot be reached or written."""
+        if settings.S3_ENDPOINT_URL:
+            s3 = self._get_s3()
+            if not s3:
+                raise RuntimeError("object storage unreachable")
+            s3.head_bucket(Bucket=settings.S3_BUCKET_NAME)
+            return
+        os.makedirs(settings.LOCAL_STORAGE_DIR, exist_ok=True)
+        if not os.access(settings.LOCAL_STORAGE_DIR, os.W_OK):
+            raise RuntimeError("local storage is not writable")
 
     def get_document_bytes(self, storage_path: str) -> bytes:
         """Retrieves raw document bytes from S3 or local sovereign storage."""
@@ -152,31 +167,30 @@ class StorageService:
 
     def delete_document_artifacts(self, tenant_id: str, document_id: str, storage_path: Optional[str] = None) -> None:
         """
-        Hard-deletes original document, rendered page images, embeddings, and any cached files.
-        Guarantees right-to-erasure compliance under UAE PDPL.
+        Hard-deletes every stored object for a document. Raises if anything could not be removed,
+        so callers never record an erasure that did not happen.
         """
         prefix = f"{tenant_id}/{document_id}/"
 
         s3 = self._get_s3()
         if s3:
-            try:
-                # List and delete all objects under the document folder
-                response = s3.list_objects_v2(Bucket=settings.S3_BUCKET_NAME, Prefix=prefix)
-                if "Contents" in response:
-                    delete_keys = [{"Key": obj["Key"]} for obj in response["Contents"]]
-                    s3.delete_objects(
-                        Bucket=settings.S3_BUCKET_NAME,
-                        Delete={"Objects": delete_keys}
-                    )
-            except Exception as e:
-                logger.error(f"Error purging S3 artifacts for document {document_id}: {e}")
+            paginator = s3.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=settings.S3_BUCKET_NAME, Prefix=prefix):
+                keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+                if not keys:
+                    continue
+                result = s3.delete_objects(Bucket=settings.S3_BUCKET_NAME, Delete={"Objects": keys})
+                if result.get("Errors"):
+                    raise RuntimeError(f"Object storage refused to delete {len(result['Errors'])} object(s)")
+        elif storage_path and storage_path.startswith("s3://"):
+            raise RuntimeError("Object storage is unreachable; document was not deleted")
 
-        # Local filesystem cleanup
         local_dir = os.path.join(settings.LOCAL_STORAGE_DIR, tenant_id, document_id)
         if os.path.exists(local_dir):
-            try:
-                shutil.rmtree(local_dir, ignore_errors=True)
-            except Exception as e:
-                logger.error(f"Error purging local directory {local_dir}: {e}")
+            shutil.rmtree(local_dir)
+
+        # Rows created under an older LOCAL_STORAGE_DIR keep their own path
+        if storage_path and not storage_path.startswith("s3://") and os.path.exists(storage_path):
+            os.remove(storage_path)
 
 storage_service = StorageService()

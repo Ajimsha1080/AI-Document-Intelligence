@@ -24,16 +24,16 @@ export function LandingScreen() {
         <div className="max-w-5xl mx-auto flex flex-col items-center text-center gap-6 relative z-10">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-zinc-800 bg-zinc-900/80 text-xs text-zinc-300">
             <span className="w-2 h-2 rounded-full bg-zinc-100 animate-pulse" />
-            <span>In-country document AI for UAE banks & fintechs</span>
+            <span>Document AI for UAE banks & fintechs</span>
           </div>
 
           <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight max-w-4xl leading-[1.08]">
-            Verified KYC data from any UAE document.{" "}
-            <span className="text-white">In seconds. In-country.</span>
+            Checked data from UAE documents.{" "}
+            <span className="text-white">On your own servers.</span>
           </h1>
 
           <p className="text-base sm:text-lg text-zinc-400 max-w-2xl leading-relaxed">
-            DocIntel reads Arabic and English documents, checks them against sovereign compliance rules, and sends only the uncertain ones to a human reviewer. Every value comes with its exact source and confidence score.
+            DocIntel reads Arabic and English documents, checks them against validation rules, and sends the uncertain ones to a human reviewer. Every value comes with its confidence score and, where available, its place on the page.
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -48,12 +48,12 @@ export function LandingScreen() {
               onClick={() => setCurrentScreen("review")}
               className="px-6 py-3 rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-200 font-semibold text-sm hover:bg-zinc-800 transition"
             >
-              Test Human Review Workspace
+              Open review workspace
             </button>
           </div>
 
           <span className="text-xs text-zinc-500 font-medium">
-            Runs 100% in UAE cloud region or on-prem · Zero foreign data egress
+            Designed to run on-premise or in a UAE cloud region
           </span>
 
           {/* Interactive Document Preview Box (Matching v2/Landing.dc.html) */}
@@ -71,7 +71,7 @@ export function LandingScreen() {
                   </div>
                   <div className="flex flex-col gap-1 flex-1">
                     <span className="font-bold text-xs p-1 rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100">
-                      784-1990-1234567-1
+                      784-1990-1234567-6
                     </span>
                     <span className="font-semibold text-xs text-zinc-800 dark:text-zinc-200">
                       Sara Ahmed Example
@@ -81,7 +81,7 @@ export function LandingScreen() {
                 </div>
                 <div className="flex justify-between text-[9px] text-zinc-400">
                   <span>UAE RESIDENT</span>
-                  <span className="text-zinc-900 dark:text-zinc-100 font-bold">100% Sovereign Ingest</span>
+                  <span className="text-zinc-900 dark:text-zinc-100 font-bold">SAMPLE</span>
                 </div>
               </div>
 
@@ -90,14 +90,14 @@ export function LandingScreen() {
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm">Emirates ID · Extracted</span>
                   <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 rounded-full border border-zinc-200 dark:border-zinc-700">
-                    1.8s P95
+                    Example
                   </span>
                 </div>
 
                 <div className="space-y-1.5 text-xs">
                   <div className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 flex justify-between">
                     <span className="text-zinc-500">ID Number</span>
-                    <span className="font-bold">784-1990-1234567-1 <span className="text-zinc-900 dark:text-zinc-100 font-bold">99%</span></span>
+                    <span className="font-bold">784-1990-1234567-6 <span className="text-zinc-900 dark:text-zinc-100 font-bold">99%</span></span>
                   </div>
                   <div className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 flex justify-between">
                     <span className="text-zinc-500">Full Name</span>
@@ -126,7 +126,7 @@ export function LandingScreen() {
             Architecture Pillars
           </span>
           <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-            Built from day one for UAE sovereign compliance.
+            Built for UAE documents and data residency.
           </h2>
         </div>
 
@@ -143,15 +143,15 @@ export function LandingScreen() {
             <span className="text-xs text-zinc-400 font-semibold">02 · VERIFY</span>
             <h3 className="font-bold text-base">Checks a compliance officer would</h3>
             <p className="text-xs text-zinc-500 leading-relaxed">
-              Enforces UAE Luhn check digits, TRN format (15 digits starting with 100), expiration dates, and sanctions name screening.
+              Checks Emirates ID check digits, TRN format (15 digits starting with 100) and expiry dates.
             </p>
           </div>
 
           <div className="p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col gap-3 shadow-xs">
-            <span className="text-xs text-zinc-400 font-semibold">03 · SOVEREIGN</span>
-            <h3 className="font-bold text-base">Zero foreign egress boundary</h3>
+            <span className="text-xs text-zinc-400 font-semibold">03 · LOCAL</span>
+            <h3 className="font-bold text-base">Local processing</h3>
             <p className="text-xs text-zinc-500 leading-relaxed">
-              Fully compliant with Federal Decree-Law No. 45/2021. Operates entirely in UAE cloud regions or air-gapped on-premise clusters.
+              OCR, search and the language model run on your own servers, to support data residency under Federal Decree-Law No. 45/2021.
             </p>
           </div>
         </div>

@@ -59,7 +59,7 @@ def get_job_queue():
     if conn and _rq_queue is None:
         try:
             from rq import Queue
-            _rq_queue = Queue("document_pipeline", connection=conn, default_timeout=300)
+            _rq_queue = Queue("document_pipeline", connection=conn, default_timeout=600)
         except Exception as e:
             logger.warning(f"Failed to initialize RQ Queue: {e}")
             _rq_queue = None
@@ -77,7 +77,7 @@ def enqueue_document_job(document_id: str, tenant_id: str) -> Optional[str]:
             job = queue.enqueue(
                 "app.worker.cli.run_worker_job",
                 args=(document_id, tenant_id),
-                job_timeout=300,
+                job_timeout=600,
                 retry=Retry(max=3, interval=[10, 30, 60])
             )
             logger.info(f"Document {document_id} enqueued to RQ job {job.id}")

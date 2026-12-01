@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from typing import Optional
@@ -8,7 +9,12 @@ from app.services.document_text_extractor import (
     OOXML_EXCEL_MIME,
     OOXML_PPT_MIME,
     OOXML_WORD_MIME,
+    PDFIUM_LOCK,
+    STRUCTURED_TEXT_MIME_TYPES,
+    UnsafeDocumentError,
+    check_office_archive,
     detect_ooxml_mime,
+    extract_structured_pages_text,
     is_safe_utf8_text,
 )
 
@@ -118,15 +124,25 @@ def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
             elif not ext:
                 mime = "text/plain"
 
-    # Reject BMP masquerading or broken header ambiguity when BMP is small binary noise unless BMP header valid
-    if mime == "image/bmp":
+    # Images must open and stay within the pixel budget (decompression bombs)
+    if mime and mime.startswith("image/") and mime in ALLOWED_MIME_TYPES:
+        from PIL import Image
         try:
-            from PIL import Image
-            import io
             with Image.open(io.BytesIO(content)) as img:
+                width, height = img.size
                 img.verify()
         except Exception:
-            mime = None
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed or unreadable image file.")
+        if width * height > settings.MAX_IMAGE_PIXELS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image dimensions are too large.")
+
+    if mime in (OOXML_WORD_MIME, OOXML_EXCEL_MIME, OOXML_PPT_MIME):
+        try:
+            check_office_archive(content)
+        except UnsafeDocumentError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Office document.")
 
     if mime == "application/json":
         try:
@@ -155,21 +171,39 @@ def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
                 detail=f"File extension '{ext}' does not match detected content type '{mime}'."
             )
 
+    # Text and Office files obey the same page limit as PDFs
+    if mime in STRUCTURED_TEXT_MIME_TYPES:
+        try:
+            pages = extract_structured_pages_text(content, mime_type=mime, filename=filename or "")
+        except UnsafeDocumentError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed or unreadable document.")
+        if pages and len(pages) > settings.MAX_PDF_PAGES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Document has about {len(pages)} pages; the limit is {settings.MAX_PDF_PAGES}."
+            )
+
     # 5. For PDFs, verify integrity and reject encrypted or malformed files
     if mime == "application/pdf":
         try:
             import pypdfium2 as pdfium
-            pdf = pdfium.PdfDocument(content)
-            # Check for encrypted PDF
-            if hasattr(pdf, "is_encrypted") and pdf.is_encrypted():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Encrypted or password-protected PDF files cannot be processed. Please provide an unencrypted document."
-                )
-            if len(pdf) == 0:
+            with PDFIUM_LOCK:
+                pdf = pdfium.PdfDocument(content)
+                try:
+                    page_total = len(pdf)
+                finally:
+                    pdf.close()
+            if page_total == 0:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Malformed or empty PDF file. No pages found."
+                )
+            if page_total > settings.MAX_PDF_PAGES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"PDF has {page_total} pages; the limit is {settings.MAX_PDF_PAGES}."
                 )
         except HTTPException:
             raise
@@ -182,7 +216,7 @@ def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
                 )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Malformed or unreadable PDF document: {e}"
+                detail="Malformed or unreadable PDF document."
             )
 
     return mime

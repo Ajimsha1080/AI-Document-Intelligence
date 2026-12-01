@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
@@ -26,6 +27,7 @@ async def run_retention_policy_sweep(db: AsyncSession, tenant_id: Optional[str] 
     tenants = tenants_res.scalars().all()
 
     total_purged = 0
+    failed = 0
     purged_by_tenant = {}
 
     for tenant in tenants:
@@ -48,11 +50,15 @@ async def run_retention_policy_sweep(db: AsyncSession, tenant_id: Optional[str] 
             file_name = doc.file_name
 
             # 1. Hard delete from S3/local storage
-            storage_service.delete_document_artifacts(
-                tenant_id=tenant.id,
-                document_id=doc_id,
-                storage_path=doc.storage_path
-            )
+            try:
+                await asyncio.to_thread(
+                    storage_service.delete_document_artifacts, tenant.id, doc_id, doc.storage_path
+                )
+            except Exception as e:
+                # Keep the row so the next sweep retries; never record a purge that did not happen
+                failed += 1
+                logger.error(f"Retention purge failed for document {doc_id}: {e}")
+                continue
 
             # 2. Hard delete document and all cascade derived data from DB
             from app.models.document import DocumentPage, ExtractedField, ValidationResult
@@ -94,6 +100,7 @@ async def run_retention_policy_sweep(db: AsyncSession, tenant_id: Optional[str] 
     return {
         "status": "completed",
         "total_purged": total_purged,
+        "total_failed": failed,
         "tenants_swept": len(tenants),
         "details": purged_by_tenant,
         "swept_at": now.isoformat()

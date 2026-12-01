@@ -64,12 +64,14 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
   };
 
   const uploadFiles = async (files: File[]) => {
+    if (isUploading) return;
     setIsUploading(true);
     setUploadProgress(10);
 
     try {
       const typeOverride = selectedType === "auto" ? undefined : selectedType;
       let lastUploadedDoc: any = null;
+      const failures: string[] = [];
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -78,30 +80,38 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
             ? `Uploading ${i + 1} of ${files.length}: ${file.name}`
             : `Uploading... ${uploadProgress}%`
         );
-        const uploadedDoc = await api.documents.upload(file, typeOverride, (progress: number) => {
-          const overall = Math.round(((i + progress / 100) / files.length) * 100);
-          setUploadProgress(overall);
-          setUploadStatusText(
-            files.length > 1
-              ? `Uploading ${i + 1} of ${files.length} (${overall}%)`
-              : `Uploading... ${overall}%`
-          );
-        });
-        lastUploadedDoc = uploadedDoc;
+        try {
+          lastUploadedDoc = await api.documents.upload(file, typeOverride, (progress: number) => {
+            const overall = Math.round(((i + progress / 100) / files.length) * 100);
+            setUploadProgress(overall);
+            setUploadStatusText(
+              files.length > 1 ? `Uploading ${i + 1} of ${files.length} (${overall}%)` : `Uploading... ${overall}%`
+            );
+          });
+        } catch (err: any) {
+          // One bad file must not stop the rest
+          failures.push(`${file.name}: ${err.message}`);
+        }
       }
+
+      for (const failure of failures.slice(0, 3)) {
+        showToast("error", failure, "تعذر تحميل أحد المستندات");
+      }
+      const uploaded = files.length - failures.length;
+      await refreshDocuments();
+      if (uploaded === 0) return;
 
       setUploadProgress(100);
       showToast(
         "success",
         files.length > 1
-          ? `Uploaded ${files.length} documents successfully. Processing pipeline started.`
-          : `Uploaded ${files[0].name} successfully. Processing pipeline started.`,
+          ? `Uploaded ${uploaded} of ${files.length} documents. Processing started.`
+          : `Uploaded ${files[0].name} successfully. Processing started.`,
         files.length > 1
-          ? `تم تحميل ${files.length} مستندات بنجاح. بدأت المعالجة الآلية.`
+          ? `تم تحميل ${uploaded} مستندات بنجاح. بدأت المعالجة الآلية.`
           : `تم تحميل ${files[0].name} بنجاح. بدأت المعالجة الآلية.`
       );
 
-      await refreshDocuments();
       if (lastUploadedDoc && lastUploadedDoc.id) {
         setSelectedDocumentId(lastUploadedDoc.id);
         setCurrentScreen("review");
@@ -139,12 +149,15 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
                 {language === "ar" ? "تحميل مستند للمعالجة" : "Upload Document"}
               </h2>
               <p className="text-xs text-zinc-500">
-                {language === "ar" ? "معالجة سيادية داخل الدولة بنسبة 100%" : "In-Country Sovereign Boundary Guaranteed"}
+                {language === "ar" ? "مساحة عرض مشتركة: لا ترفع مستندات حقيقية" : "Shared demo: please do not upload real documents"}
               </p>
             </div>
           </div>
           <button
+            type="button"
+            aria-label="Close"
             onClick={onClose}
+            disabled={isUploading}
             className="p-1 rounded-md text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
           >
             <X className="w-4 h-4" />
@@ -230,9 +243,8 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
         <div className="flex items-center justify-between text-xs text-zinc-400 pt-2 border-t border-zinc-100 dark:border-zinc-800">
           <span className="flex items-center gap-1.5 text-zinc-900 dark:text-zinc-100 font-semibold">
             <CheckCircle2 className="w-3.5 h-3.5" />
-            Zero-Egress Sovereign Boundary
+            Processed on this server
           </span>
-          <span className="text-zinc-400">UAE PDPL Law 45/2021</span>
         </div>
       </div>
     </div>

@@ -9,10 +9,10 @@ from app.services.event_bus import event_bus
 
 logger = logging.getLogger("stuck_job_sweeper")
 
-async def sweep_stuck_jobs(db: AsyncSession, timeout_seconds: int = 300, queued_timeout_minutes: int = 15) -> int:
+async def sweep_stuck_jobs(db: AsyncSession, timeout_seconds: int = 900, queued_timeout_minutes: int = 15) -> int:
     """
     Finds documents stuck in:
-    1. 'processing' state past timeout_seconds (default 5 mins), OR
+    1. 'processing' state past timeout_seconds (default 15 mins, above the job timeout), OR
     2. 'queued' state past queued_timeout_minutes (default 15 mins).
     Transitions them to 'failed', records immutable audit logs, and emits failure events.
     """
@@ -23,7 +23,7 @@ async def sweep_stuck_jobs(db: AsyncSession, timeout_seconds: int = 300, queued_
     stmt = select(Document).where(
         or_(
             and_(Document.status == "processing", Document.updated_at < processing_cutoff),
-            and_(Document.status == "queued", Document.created_at < queued_cutoff)
+            and_(Document.status == "queued", Document.updated_at < queued_cutoff)
         )
     )
     res = await db.execute(stmt)

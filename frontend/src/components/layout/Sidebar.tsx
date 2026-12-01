@@ -26,16 +26,16 @@ export function Sidebar() {
     setIsMobileMenuOpen,
     setInboxFilter,
     setInboxTypeFilter,
+    stats,
+    userRole,
   } = useApp();
 
-  const totalCount = documents.length;
-  const needsReviewCount = documents.filter((d) => d.status === "needs_review").length;
+  const totalCount = stats?.total ?? documents.length;
+  const needsReviewCount = stats?.by_status.needs_review ?? documents.filter((d) => d.status === "needs_review").length;
   const emiratesIdNeedsReviewCount = documents.filter(
     (d) => d.documentType === "emirates_id" && d.status === "needs_review"
   ).length;
-  const invoiceOrLicenseCount = documents.filter(
-    (d) => d.documentType === "commercial_invoice" || d.documentType === "uae_trade_license"
-  ).length;
+  const invoiceCount = stats?.by_type.commercial_invoice ?? documents.filter((d) => d.documentType === "commercial_invoice").length;
 
   const navLinks = [
     {
@@ -85,6 +85,9 @@ export function Sidebar() {
     },
   ];
 
+  // Audit, access and team administration need the admin role
+  const visibleLinks = navLinks.filter((l) => userRole === "admin" || (l.id !== "governance" && l.id !== "team"));
+
   const isCurrent = (id: ScreenId) => {
     if (id === "command" && (currentScreen === "command" || currentScreen === "dashboard" || currentScreen === "documents")) return true;
     if (id === "schemas" && (currentScreen === "schemas" || currentScreen === "builder")) return true;
@@ -109,7 +112,7 @@ export function Sidebar() {
           Workspace
         </span>
 
-        {navLinks.map((item) => {
+        {visibleLinks.map((item) => {
           const Icon = item.icon;
           const active = isCurrent(item.id);
 
@@ -125,7 +128,7 @@ export function Sidebar() {
             >
               <div className="flex items-center gap-3 truncate">
                 <Icon
-                  className={`w-4.5 h-4.5 shrink-0 ${
+                  className={`w-[18px] h-[18px] shrink-0 ${
                     active ? "text-zinc-950 dark:text-zinc-50" : "text-zinc-400"
                   }`}
                 />
@@ -161,7 +164,7 @@ export function Sidebar() {
             }}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 transition text-start cursor-pointer"
           >
-            <span>IDs Needing Review</span>
+            <span>{language === "ar" ? "هويات للمراجعة" : "IDs Needing Review"}</span>
             <span className="text-xs text-zinc-400 font-semibold">{emiratesIdNeedsReviewCount}</span>
           </button>
           <button
@@ -173,8 +176,8 @@ export function Sidebar() {
             }}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 transition text-start cursor-pointer"
           >
-            <span>Invoices &amp; Licenses</span>
-            <span className="text-xs text-zinc-400 font-semibold">{invoiceOrLicenseCount}</span>
+            <span>{language === "ar" ? "الفواتير" : "Invoices"}</span>
+            <span className="text-xs text-zinc-400 font-semibold">{invoiceCount}</span>
           </button>
         </div>
 
@@ -202,14 +205,14 @@ export function Sidebar() {
         <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 text-xs sm:text-sm flex flex-col gap-1.5">
           <div className="flex items-center gap-2 font-bold text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm">
             <ShieldCheck className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-            <span>Sovereign Boundary</span>
+            <span>Local processing</span>
           </div>
           <p className="text-[11px] sm:text-xs text-zinc-500 leading-snug">
-            100% In-Country UAE Data Boundary (Federal Decree-Law 45/2021)
+            Processing runs on this server. No document content is sent to outside services.
           </p>
           <div className="pt-1.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs text-zinc-400 font-medium">
             <span>{activeTenant.tier.split(" ")[0]}</span>
-            <span className="text-zinc-900 dark:text-zinc-100 font-bold">In-Region</span>
+            <span className="text-zinc-900 dark:text-zinc-100 font-bold">Demo</span>
           </div>
         </div>
       </div>
@@ -219,7 +222,7 @@ export function Sidebar() {
   return (
     <>
       {/* Desktop Persistent Sidebar */}
-      <aside className="hidden md:flex w-64 shrink-0 bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800 flex-col py-5 px-3.5 select-none h-full">
+      <aside className="hidden md:flex w-64 shrink-0 bg-white dark:bg-zinc-900 border-e border-zinc-200 dark:border-zinc-800 flex-col py-5 px-3.5 select-none h-full">
         {navContent}
       </aside>
 

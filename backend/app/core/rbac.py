@@ -61,3 +61,7 @@ def has_permission(role: str, permission: Permission) -> bool:
         return permission in ROLE_PERMISSIONS.get(user_role, set())
     except ValueError:
         return False
+
+def must_mask_pii(role: str) -> bool:
+    """Only admins and reviewers work with unmasked personal data."""
+    return role not in (UserRole.ADMIN.value, UserRole.REVIEWER.value)

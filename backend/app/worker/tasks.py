@@ -1,361 +1,259 @@
+import asyncio
+import io
 import logging
-from typing import Optional
-from datetime import datetime, timezone
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_
-
-from app.core.database import AsyncSessionLocal
-from app.models.document import Document, ExtractedField, DocumentPage, ValidationResult
-from app.models.document_type import DocumentType
-from app.services.storage_service import storage_service
-from app.services.model_engine.factory import get_model_provider
-from app.pipeline.preprocessor import ImagePreprocessor
-from app.pipeline.validator import run_validation_rules
-from app.services.audit_service import log_audit_event
-from app.services.event_bus import event_bus
 import time
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import and_, delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.document import Document, DocumentPage, ExtractedField, ValidationResult
+from app.models.document_chunk import DocumentChunk
+from app.models.document_type import DocumentType
+from app.models.tenant import Tenant
+from app.pipeline.preprocessor import ImagePreprocessor, map_box_to_original
+from app.pipeline.validator import run_validation_rules
+from app.schemas.document_type import STANDARD_TYPE_CODES
+from app.services.audit_service import log_audit_event
+from app.services.document_text_extractor import get_document_page_count
+from app.services.document_type_service import ensure_default_document_types
+from app.services.event_bus import event_bus
+from app.services.model_engine.base import BoundingBox
+from app.services.model_engine.factory import get_model_provider
+from app.services.rag.chunker import chunk_document_tokens, chunk_text_fallback
+from app.services.rag.providers import get_default_embedding_provider
+from app.services.rag.retriever import store_pgvectors
+from app.services.storage_service import storage_service
 
 logger = logging.getLogger("worker_task")
 
-async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession) -> Document:
+CHUNK_WORDS = 40
+TYPE_MISMATCH_CONFIDENCE = 0.85
+
+
+def _frame_count(content: bytes) -> int:
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(content)) as img:
+            return int(getattr(img, "n_frames", 1))
+    except Exception:
+        return 1
+
+
+def _prepare(raw: bytes, mime_type: str) -> tuple[bytes, Dict[str, Any]]:
+    """Single images are cleaned here; PDFs, Office/text and multi-frame images are handled per page by the adapter."""
+    if not (mime_type or "").startswith("image/") or _frame_count(raw) > 1:
+        return raw, {"transforms": []}
+    return ImagePreprocessor.preprocess_image(raw)
+
+
+def _map_box(box: Optional[BoundingBox], transforms: list) -> Optional[BoundingBox]:
+    if box is None or not transforms:
+        return box
+    x, y, w, h = map_box_to_original(box.x, box.y, box.width, box.height, transforms)
+    return BoundingBox(x=round(x, 4), y=round(y, 4), width=round(max(0.001, w), 4), height=round(max(0.001, h), 4))
+
+
+def _retries_left() -> int:
+    try:
+        from rq import get_current_job
+        job = get_current_job()
+        return int(job.retries_left or 0) if job else 0
+    except Exception:
+        return 0
+
+
+async def _clear_derived(db: AsyncSession, document_id: str) -> None:
+    for model in (ExtractedField, DocumentPage, DocumentChunk, ValidationResult):
+        await db.execute(delete(model).where(model.document_id == document_id))
+    await db.flush()
+
+
+async def _index_chunks(db: AsyncSession, doc: Document, chunks: List[Dict[str, Any]]) -> None:
+    if not chunks:
+        return
+    embedder = get_default_embedding_provider()
+    vectors = await asyncio.to_thread(embedder.embed_texts, [c["chunk_text"] for c in chunks])
+    for ch, vector in zip(chunks, vectors):
+        db.add(DocumentChunk(
+            document_id=doc.id,
+            tenant_id=doc.tenant_id,
+            page_number=ch["page_number"],
+            chunk_index=ch["chunk_index"],
+            chunk_text=ch["chunk_text"],
+            chunk_text_normalized=ch["chunk_text_normalized"],
+            bounding_box=ch["bounding_box"],
+            embedding=vector,
+            token_count=ch["token_count"],
+        ))
+    await db.flush()
+    await store_pgvectors(db, doc.id)
+
+
+async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession) -> Optional[Document]:
     stmt = select(Document).where(and_(Document.id == document_id, Document.tenant_id == tenant_id))
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
+    doc = (await db.execute(stmt)).scalar_one_or_none()
     if not doc:
-        logger.error(f"Worker task error: Document {document_id} for tenant {tenant_id} not found.")
+        logger.error(f"Document {document_id} for tenant {tenant_id} not found.")
         return None
 
-    # 1. Update status to processing and emit preprocessing event
+    started = time.perf_counter()
     doc.status = "processing"
     await db.commit()
-    t_start = time.perf_counter()
 
-    await event_bus.emit_event(
-        tenant_id=tenant_id,
-        document_id=document_id,
-        stage="preprocessing",
-        status="processing",
-        stage_duration_ms=0.0,
-        progress_pct=15,
-        details={"file_name": doc.file_name}
-    )
+    async def emit(stage: str, status: str, pct: int, duration: float = 0.0, details: Optional[dict] = None):
+        await event_bus.emit_event(
+            tenant_id=tenant_id, document_id=document_id, stage=stage, status=status,
+            stage_duration_ms=duration, progress_pct=pct, details=details,
+        )
+
+    await emit("preprocessing", "processing", 15, details={"file_name": doc.file_name})
 
     try:
-        # 2. Retrieve document bytes
-        raw_bytes = storage_service.get_document_bytes(doc.storage_path)
-
-        # 3. Preprocess image or handle multi-page PDF
-        t_prep_start = time.perf_counter()
-        is_pdf = raw_bytes.startswith(b"%PDF")
-        if is_pdf:
-            processed_bytes = raw_bytes
-            prep_meta = {"is_pdf": True}
-        else:
-            processed_bytes, prep_meta = ImagePreprocessor.preprocess_image(raw_bytes)
-        prep_ms = (time.perf_counter() - t_prep_start) * 1000
-
-        # 4. Resolve document type
+        # 1. Load and prepare
+        raw_bytes = await asyncio.to_thread(storage_service.get_document_bytes, doc.storage_path)
+        t0 = time.perf_counter()
+        processed, meta = await asyncio.to_thread(_prepare, raw_bytes, doc.mime_type)
+        transforms = meta.get("transforms") or []
         provider = get_model_provider()
-        doc_type_code = None
-        schema_def = {}
+        await emit("ocr", "processing", 40, (time.perf_counter() - t0) * 1000)
+
+        # 2. Read text once (cached in the provider for classification and extraction)
+        t0 = time.perf_counter()
+        if hasattr(provider, "_get_document_tokens_and_pages"):
+            await asyncio.to_thread(
+                provider._get_document_tokens_and_pages, processed, doc.mime_type, doc.file_name or ""
+            )
+        classification = await provider.classify_document(processed, doc.file_name)
+        doc.language_detected = classification.language
+
+        # 3. Resolve the document type
+        await ensure_default_document_types(db, doc.tenant_id)
+        doc_type: Optional[DocumentType] = None
         if doc.document_type_id:
-            dt_stmt = select(DocumentType).where(DocumentType.id == doc.document_type_id)
-            dt_res = await db.execute(dt_stmt)
-            dt = dt_res.scalar_one_or_none()
-            if dt:
-                doc_type_code = dt.code
-                schema_def = dt.schema_definition or {}
-
-        if not doc_type_code:
-            classification = await provider.classify_document(processed_bytes, doc.file_name)
-            doc_type_code = classification.document_type_code
-            doc.language_detected = classification.language
-            if doc_type_code != "unknown":
-                dt_stmt = select(DocumentType).where(
-                    and_(DocumentType.tenant_id == doc.tenant_id, DocumentType.code == doc_type_code)
-                )
-                dt_res = await db.execute(dt_stmt)
-                matching_dt = dt_res.scalar_one_or_none()
-                if matching_dt:
-                    doc.document_type_id = matching_dt.id
-                    schema_def = matching_dt.schema_definition or {}
-        else:
-            classification = await provider.classify_document(processed_bytes, doc.file_name)
-            doc.language_detected = classification.language
-
-        if doc_type_code == "unknown":
-            doc.status = "needs_review"
-            doc.confidence_score = 0.30
-            from sqlalchemy import delete
-            from app.models.document_chunk import DocumentChunk
-            from app.services.rag.chunker import chunk_document_tokens, chunk_text_fallback
-            from app.services.rag.providers import get_default_embedding_provider
-
-            await db.execute(delete(ValidationResult).where(ValidationResult.document_id == doc.id))
-            await db.execute(delete(DocumentPage).where(DocumentPage.document_id == doc.id))
-            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
-            await db.flush()
-
-            # Persist all DocumentPage rows and index RAG chunks even for custom/unknown PDFs
-            unknown_pages = []
-            try:
-                if hasattr(provider, "_get_document_tokens_and_pages"):
-                    _, unknown_pages, _ = provider._get_document_tokens_and_pages(processed_bytes)
-            except Exception:
-                unknown_pages = []
-
-            if unknown_pages:
-                embedder = get_default_embedding_provider()
-                for p in unknown_pages:
-                    db.add(
-                        DocumentPage(
-                            document_id=doc.id,
-                            tenant_id=doc.tenant_id,
-                            page_number=p.page_number,
-                            image_path=doc.storage_path,
-                            width=p.width,
-                            height=p.height,
-                        )
+            doc_type = await db.get(DocumentType, doc.document_type_id)
+        elif classification.document_type_code != "unknown":
+            doc_type = (
+                await db.execute(
+                    select(DocumentType).where(
+                        DocumentType.tenant_id == doc.tenant_id,
+                        DocumentType.code == classification.document_type_code,
+                        DocumentType.is_active == True,
                     )
-                    p_tokens = getattr(p, "blocks", []) or []
-                    if p_tokens:
-                        for ch in chunk_document_tokens(p_tokens, target_chunk_tokens=40, page_number=p.page_number):
-                            db.add(
-                                DocumentChunk(
-                                    document_id=doc.id,
-                                    tenant_id=doc.tenant_id,
-                                    page_number=ch["page_number"],
-                                    chunk_index=ch["chunk_index"],
-                                    chunk_text=ch["chunk_text"],
-                                    chunk_text_normalized=ch["chunk_text_normalized"],
-                                    bounding_box=ch["bounding_box"],
-                                    embedding=embedder.embed_query(ch["chunk_text"]),
-                                    token_count=ch["token_count"],
-                                )
-                            )
-            else:
-                from app.services.document_text_extractor import get_document_page_count
-                total_doc_pages = get_document_page_count(
-                    raw_bytes,
-                    mime_type=doc.mime_type,
-                    filename=doc.file_name or "",
                 )
-                for p_num in range(1, total_doc_pages + 1):
-                    db.add(
-                        DocumentPage(
-                            document_id=doc.id,
-                            tenant_id=doc.tenant_id,
-                            page_number=p_num,
-                            image_path=doc.storage_path,
-                            width=1000,
-                            height=1400,
-                        )
-                    )
-                if doc.file_name:
-                    embedder = get_default_embedding_provider()
-                    for ch in chunk_text_fallback(doc.file_name, target_words=20, page_number=1):
-                        db.add(
-                            DocumentChunk(
-                                document_id=doc.id,
-                                tenant_id=doc.tenant_id,
-                                page_number=1,
-                                chunk_index=ch["chunk_index"],
-                                chunk_text=ch["chunk_text"],
-                                chunk_text_normalized=ch["chunk_text_normalized"],
-                                bounding_box=ch["bounding_box"],
-                                embedding=embedder.embed_query(ch["chunk_text"]),
-                                token_count=ch["token_count"],
-                            )
-                        )
-            val_row = ValidationResult(
-                document_id=doc.id,
-                tenant_id=doc.tenant_id,
-                rule_name="document_type_classification",
-                passed=False,
-                severity="error",
-                message="Unrecognized document type. Routed to manual review."
-            )
-            db.add(val_row)
-            await log_audit_event(
-                db=db,
-                tenant_id=doc.tenant_id,
-                actor_id="system_worker",
-                actor_email="worker@pipeline.local",
-                actor_role="system",
-                action="DOCUMENT_PROCESSED",
-                entity_type="document",
-                entity_id=doc.id,
-                details={
-                    "status": "needs_review",
-                    "confidence": 0.30,
-                    "validation_errors": True,
-                    "reason": "Unrecognized document type"
-                }
-            )
-            await db.commit()
-            await db.refresh(doc)
+            ).scalar_one_or_none()
+            if doc_type:
+                doc.document_type_id = doc_type.id
 
-            # Emit terminal needs_review event
-            total_ms = (time.perf_counter() - t_start) * 1000
-            await event_bus.emit_event(
-                tenant_id=tenant_id,
-                document_id=document_id,
-                stage="needs_review",
-                status="needs_review",
-                stage_duration_ms=total_ms,
-                progress_pct=100,
-                details={"reason": "Unrecognized document type"}
-            )
-            return doc
+        type_code = doc_type.code if doc_type else "unknown"
+        schema_def = (doc_type.schema_definition or {}) if doc_type else {}
 
-        # 5. Emit OCR Stage Event
-        await event_bus.emit_event(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            stage="ocr",
-            status="processing",
-            stage_duration_ms=prep_ms,
-            progress_pct=40,
-            details={"document_type": doc_type_code}
+        # 4. Extract
+        extraction = await provider.extract_fields(
+            document_bytes=processed, document_type_code=type_code, schema_definition=schema_def
+        )
+        fields = extraction.fields if doc_type else []
+        await emit("parsing", "processing", 70, (time.perf_counter() - t0) * 1000, {"fields_extracted": len(fields)})
+
+        # 5. Replace derived data
+        await _clear_derived(db, doc.id)
+        page_total = max(
+            len(extraction.pages),
+            await asyncio.to_thread(get_document_page_count, raw_bytes, doc.mime_type, doc.file_name or ""),
+        )
+        sizes = {p.page_number: p for p in extraction.pages}
+        for number in range(1, page_total + 1):
+            p = sizes.get(number)
+            db.add(DocumentPage(
+                document_id=doc.id, tenant_id=doc.tenant_id, page_number=number, image_path=doc.storage_path,
+                width=p.width if p else 1000, height=p.height if p else 1400,
+            ))
+        for f in fields:
+            box = _map_box(f.bounding_box, transforms)
+            f.bounding_box = box
+            db.add(ExtractedField(
+                document_id=doc.id, tenant_id=doc.tenant_id, field_name=f.field_name,
+                value=f.value[:1000] if f.value else f.value,
+                raw_value=f.raw_value[:1000] if f.raw_value else f.raw_value,
+                confidence=f.confidence, page_number=f.page_number,
+                bounding_box=box.model_dump() if box else None,
+            ))
+
+        # 6. Index for search
+        chunks: List[Dict[str, Any]] = []
+        for p in extraction.pages:
+            blocks = [{"text": b["text"], "box": _map_box(b.get("box"), transforms)} for b in p.blocks]
+            chunks.extend(chunk_document_tokens(blocks, target_chunk_tokens=CHUNK_WORDS, page_number=p.page_number))
+        if not chunks:
+            lines = [f"{f.field_name}: {f.value}" for f in fields if f.value]
+            chunks = chunk_text_fallback(" \n ".join(lines), target_words=30, page_number=1)
+        await _index_chunks(db, doc, chunks)
+
+        # 7. Validate
+        t0 = time.perf_counter()
+        await emit("validating", "processing", 85)
+        outcomes = run_validation_rules(type_code, fields, schema_def) if doc_type else []
+
+        def fail(rule: str, message: str, severity: str = "error"):
+            outcomes.append({"rule_name": rule, "passed": False, "severity": severity, "message": message})
+
+        if not doc_type:
+            fail("DOCUMENT_TYPE_CLASSIFICATION", "Document type not recognised. Choose a type and reprocess.")
+        elif not any(f.value for f in fields):
+            fail("NO_FIELDS_EXTRACTED", "No field values could be read from this document.")
+        if (
+            doc_type
+            and type_code in STANDARD_TYPE_CODES
+            and classification.document_type_code not in ("unknown", type_code)
+            and classification.confidence >= TYPE_MISMATCH_CONFIDENCE
+        ):
+            fail(
+                "DOCUMENT_TYPE_MISMATCH",
+                f"The content looks like '{classification.document_type_code}', not '{type_code}'.",
+                "warning",
+            )
+        skipped = getattr(provider, "skipped_ocr_pages", 0)
+        if skipped:
+            fail("OCR_PAGE_LIMIT", f"{skipped} scanned page(s) beyond the OCR limit were not read.", "warning")
+
+        for o in outcomes:
+            db.add(ValidationResult(
+                document_id=doc.id, tenant_id=doc.tenant_id, rule_name=o["rule_name"][:100],
+                passed=o["passed"], severity=o["severity"], message=o["message"][:500],
+            ))
+
+        # 8. Approve automatically only when there is something to approve and nothing to question
+        has_errors = any(not o["passed"] and o["severity"] == "error" for o in outcomes)
+        all_passed = all(o["passed"] for o in outcomes)
+        doc.confidence_score = extraction.overall_confidence if doc_type else classification.confidence
+        auto_approve = bool(doc_type) and all_passed and any(f.value for f in fields)
+        doc.status = "approved" if auto_approve else "needs_review"
+
+        total_ms = round((time.perf_counter() - started) * 1000, 2)
+        await log_audit_event(
+            db=db, tenant_id=doc.tenant_id, actor_id="system_worker", actor_email="worker@pipeline.local",
+            actor_role="system", action="DOCUMENT_PROCESSED", entity_type="document", entity_id=doc.id,
+            details={
+                "status": doc.status,
+                "confidence": doc.confidence_score,
+                "validation_errors": has_errors,
+                "processing_ms": total_ms,
+                "backend_used": getattr(provider, "backend_name", "local"),
+            },
+        )
+        await db.commit()
+        await db.refresh(doc)
+
+        await emit(
+            doc.status, doc.status, 100, (time.perf_counter() - t0) * 1000,
+            {"total_processing_ms": total_ms, "confidence": doc.confidence_score, "has_validation_errors": has_errors},
         )
 
-        # 6. Execute model provider
-        t_ocr_start = time.perf_counter()
-        extraction_res = await provider.extract_fields(
-            document_bytes=processed_bytes,
-            document_type_code=doc_type_code,
-            schema_definition=schema_def
-        )
-        ocr_ms = (time.perf_counter() - t_ocr_start) * 1000
-
-        # 7. Emit Parsing Stage Event
-        await event_bus.emit_event(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            stage="parsing",
-            status="processing",
-            stage_duration_ms=ocr_ms,
-            progress_pct=70,
-            details={"fields_extracted": len(extraction_res.fields)}
-        )
-
-        # 8. Clean up old records before saving new ones (idempotent / retry safe)
-        from sqlalchemy import delete
-        from app.models.document_chunk import DocumentChunk
-        await db.execute(delete(ExtractedField).where(ExtractedField.document_id == doc.id))
-        await db.execute(delete(DocumentPage).where(DocumentPage.document_id == doc.id))
-        await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
-        await db.execute(delete(ValidationResult).where(ValidationResult.document_id == doc.id))
-        await db.flush()
-
-        # 9. Save pages
-        for p in extraction_res.pages:
-            page_row = DocumentPage(
-                document_id=doc.id,
-                tenant_id=doc.tenant_id,
-                page_number=p.page_number,
-                image_path=doc.storage_path,
-                width=p.width,
-                height=p.height
-            )
-            db.add(page_row)
-
-        # 9. Save extracted fields
-        has_missing_or_low_conf = False
-        for ef in extraction_res.fields:
-            bbox_dict = ef.bounding_box.model_dump() if ef.bounding_box else None
-            field_row = ExtractedField(
-                document_id=doc.id,
-                tenant_id=doc.tenant_id,
-                field_name=ef.field_name,
-                value=ef.value,
-                raw_value=ef.raw_value,
-                confidence=ef.confidence,
-                page_number=ef.page_number,
-                bounding_box=bbox_dict
-            )
-            db.add(field_row)
-            if ef.value is None or ef.confidence < 0.85:
-                has_missing_or_low_conf = True
-
-        # Generate layout-aware document chunks for Sovereign RAG
-        from app.models.document_chunk import DocumentChunk
-        from app.services.rag.chunker import chunk_document_tokens, chunk_text_fallback
-        from app.services.rag.providers import get_default_embedding_provider
-
-        embedder = get_default_embedding_provider()
-        all_chunks_data = []
-
-        for p in extraction_res.pages:
-            p_tokens = getattr(p, "blocks", []) or []
-            if p_tokens:
-                p_chunks = chunk_document_tokens(p_tokens, target_chunk_tokens=40, page_number=p.page_number)
-                all_chunks_data.extend(p_chunks)
-
-        if not all_chunks_data:
-            field_lines = [f"{f.field_name}: {f.value}" for f in extraction_res.fields if f.value]
-            all_chunks_data = chunk_text_fallback(" \n ".join(field_lines), target_words=30, page_number=1)
-
-        for ch in all_chunks_data:
-            chunk_embedding = embedder.embed_query(ch["chunk_text"])
-            db_chunk = DocumentChunk(
-                document_id=doc.id,
-                tenant_id=doc.tenant_id,
-                page_number=ch["page_number"],
-                chunk_index=ch["chunk_index"],
-                chunk_text=ch["chunk_text"],
-                chunk_text_normalized=ch["chunk_text_normalized"],
-                bounding_box=ch["bounding_box"],
-                embedding=chunk_embedding,
-                token_count=ch["token_count"]
-            )
-            db.add(db_chunk)
-
-        # 10. Emit Validating Stage Event
-        t_val_start = time.perf_counter()
-        parse_ms = (t_val_start - t_ocr_start) * 1000 - ocr_ms
-        await event_bus.emit_event(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            stage="validating",
-            status="processing",
-            stage_duration_ms=round(max(0.1, parse_ms), 2),
-            progress_pct=85
-        )
-
-        # 11. Run validation engine
-        val_outcomes = run_validation_rules(
-            document_type_code=doc_type_code,
-            fields=extraction_res.fields,
-            schema_definition=schema_def
-        )
-        val_ms = (time.perf_counter() - t_val_start) * 1000
-
-        has_validation_errors = False
-        for vo in val_outcomes:
-            val_row = ValidationResult(
-                document_id=doc.id,
-                tenant_id=doc.tenant_id,
-                rule_name=vo["rule_name"],
-                passed=vo["passed"],
-                severity=vo["severity"],
-                message=vo["message"]
-            )
-            db.add(val_row)
-            if not vo["passed"] and vo["severity"] == "error":
-                has_validation_errors = True
-
-        # 12. Set final document status
-        doc.confidence_score = extraction_res.overall_confidence
-        if has_validation_errors or has_missing_or_low_conf:
-            doc.status = "needs_review"
-            terminal_stage = "needs_review"
-        else:
-            doc.status = "approved"
-            terminal_stage = "approved"
+        # 9. Notify after the approval is durable
+        if auto_approve:
             try:
                 from app.services.webhook_service import dispatch_document_approved_webhook
-                fields_dict = {f.field_name: f.value for f in extraction_res.fields}
+                tenant = await db.get(Tenant, doc.tenant_id)
                 await dispatch_document_approved_webhook(
                     tenant_id=doc.tenant_id,
                     document_id=doc.id,
@@ -363,96 +261,46 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
                         "file_name": doc.file_name,
                         "status": "approved",
                         "confidence_score": doc.confidence_score,
-                        "extracted_fields": fields_dict
-                    }
+                        "fields": {f.field_name: f.value for f in fields},
+                    },
+                    webhook_url=tenant.webhook_url if tenant else None,
                 )
             except Exception as wh_err:
-                logger.warning(f"Auto-approve webhook dispatch encountered error: {wh_err}")
-
-        await log_audit_event(
-            db=db,
-            tenant_id=doc.tenant_id,
-            actor_id="system_worker",
-            actor_email="worker@pipeline.local",
-            actor_role="system",
-            action="DOCUMENT_PROCESSED",
-            entity_type="document",
-            entity_id=doc.id,
-            details={
-                "status": doc.status,
-                "confidence": doc.confidence_score,
-                "validation_errors": has_validation_errors,
-                "backend_used": getattr(provider, "backend_name", "local")
-            }
-        )
-        await db.commit()
-        await db.refresh(doc)
-
-        # 13. Emit terminal stage event
-        total_ms = (time.perf_counter() - t_start) * 1000
-        await event_bus.emit_event(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            stage=terminal_stage,
-            status=doc.status,
-            stage_duration_ms=val_ms,
-            progress_pct=100,
-            details={
-                "total_processing_ms": round(total_ms, 2),
-                "confidence": doc.confidence_score,
-                "has_validation_errors": has_validation_errors
-            }
-        )
+                logger.warning(f"Auto-approve webhook error: {type(wh_err).__name__}")
         return doc
 
     except Exception as e:
-        logger.exception(f"Pipeline error processing document {document_id}: {e}")
+        logger.exception(f"Pipeline error processing document {document_id}")
         await db.rollback()
+        will_retry = _retries_left() > 0
+        status = "queued" if will_retry else "failed"
         try:
-            stmt = select(Document).where(and_(Document.id == document_id, Document.tenant_id == tenant_id))
-            res = await db.execute(stmt)
-            failed_doc = res.scalar_one_or_none()
+            failed_doc = (await db.execute(stmt)).scalar_one_or_none()
             if failed_doc:
-                failed_doc.status = "failed"
+                failed_doc.status = status
                 await log_audit_event(
-                    db=db,
-                    tenant_id=tenant_id,
-                    actor_id="system_worker",
-                    actor_email="worker@pipeline.local",
-                    actor_role="system",
-                    action="DOCUMENT_PROCESS_FAILED",
-                    entity_type="document",
-                    entity_id=document_id,
-                    details={"error": str(e)}
+                    db=db, tenant_id=tenant_id, actor_id="system_worker", actor_email="worker@pipeline.local",
+                    actor_role="system", action="DOCUMENT_PROCESS_RETRY" if will_retry else "DOCUMENT_PROCESS_FAILED",
+                    entity_type="document", entity_id=document_id, details={"error": type(e).__name__},
                 )
                 await db.commit()
         except Exception as save_err:
-            logger.error(f"Failed to record failed status in DB: {save_err}")
+            logger.error(f"Failed to record status in DB: {save_err}")
             await db.rollback()
-
-        total_ms = (time.perf_counter() - t_start) * 1000 if 't_start' in locals() else 0.0
-        await event_bus.emit_event(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            stage="failed",
-            status="failed",
-            stage_duration_ms=total_ms,
-            progress_pct=100,
-            details={"error": str(e)}
+        await emit(
+            status, status, 5 if will_retry else 100, (time.perf_counter() - started) * 1000,
+            {"error": "Processing failed"},
         )
         # Re-raise so RQ can retry
         raise
+
 
 async def process_document_pipeline(
     document_id: str,
     tenant_id: str,
     db: Optional[AsyncSession] = None
-) -> Document:
-    """
-    End-to-end extraction pipeline execution:
-    If db session is provided (e.g. testing context), uses it;
-    otherwise creates a worker engine with NullPool, runs the job, and disposes the engine cleanly.
-    """
+) -> Optional[Document]:
+    """Runs the pipeline with the given session, or with a dedicated worker engine."""
     if db is not None:
         return await _run_pipeline_core(document_id, tenant_id, db)
 

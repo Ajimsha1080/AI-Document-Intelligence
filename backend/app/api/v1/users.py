@@ -25,6 +25,7 @@ async def list_users(
     result = await db.execute(stmt)
     return result.scalars().all()
 
+@router.post("", response_model=UserResponse, include_in_schema=False)
 @router.post("/", response_model=UserResponse)
 async def create_user(
     payload: UserCreate,
@@ -37,17 +38,16 @@ async def create_user(
     # Check if email is already in use
     stmt = select(User).where(User.email == clean_email)
     res = await db.execute(stmt)
-    if res.scalar_one_or_none():
+    new_user = res.scalar_one_or_none()
+    if new_user and (new_user.is_active or new_user.tenant_id != actor.tenant_id):
         raise HTTPException(status_code=400, detail="User with this email already exists")
 
-    new_user = User(
-        tenant_id=actor.tenant_id,
-        email=clean_email,
-        hashed_password=hash_password(payload.password),
-        full_name=payload.full_name,
-        role=payload.role.value if isinstance(payload.role, UserRole) else str(payload.role),
-        is_active=True
-    )
+    # Re-inviting a deactivated colleague brings the account back with the new details
+    new_user = new_user or User(tenant_id=actor.tenant_id, email=clean_email)
+    new_user.hashed_password = hash_password(payload.password)
+    new_user.full_name = payload.full_name
+    new_user.role = payload.role.value if isinstance(payload.role, UserRole) else str(payload.role)
+    new_user.is_active = True
     db.add(new_user)
     await db.flush()
 

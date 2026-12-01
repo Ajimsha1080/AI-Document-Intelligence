@@ -1,11 +1,12 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies (no external analytics/telemetry)
+# System dependencies (no external analytics/telemetry)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
     curl \
+    fonts-dejavu-core \
+    libgomp1 \
     tesseract-ocr \
     tesseract-ocr-ara \
     tesseract-ocr-eng \
@@ -15,11 +16,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# The embedding model is baked in at build time: nothing is downloaded at runtime
+ENV DOCS_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+ENV FASTEMBED_CACHE_DIR=/opt/fastembed
+COPY scripts/download_models.py scripts/download_models.py
+RUN python scripts/download_models.py
+
 COPY . .
 
-# Sovereign Data Guard: prevent sending traces/metrics outside UAE by default
+RUN useradd --system --uid 10001 app \
+    && mkdir -p /data/sovereign_storage \
+    && chown -R app /data /app /opt/fastembed
+USER app
+
 ENV STRICT_LOCAL_ONLY=true
 ENV PYTHONUNBUFFERED=1
+ENV HF_HUB_OFFLINE=1
 
 EXPOSE 8000
 

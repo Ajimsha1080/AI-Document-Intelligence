@@ -47,3 +47,20 @@ export function formatDateBilingual(dateStr: string, isArabic: boolean = false):
     return dateStr;
   }
 }
+
+/** Quotes a CSV cell and stops spreadsheet apps from running it as a formula. */
+export function csvCell(value: unknown): string {
+  let text = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+export function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  // Revoking immediately can cancel the download
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

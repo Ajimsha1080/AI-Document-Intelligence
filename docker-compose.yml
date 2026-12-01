@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_secure_pass}
       POSTGRES_DB: ${POSTGRES_DB:-uae_doc_intelligence}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,12 +19,13 @@ services:
   redis:
     image: redis:7-alpine
     container_name: docsmvp_redis
+    command: redis-server --requirepass ${REDIS_PASSWORD:-redis_dev_pass}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-redis_dev_pass} ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -37,8 +38,8 @@ services:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -71,19 +72,27 @@ services:
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_secure_pass}@postgres:5432/${POSTGRES_DB:-uae_doc_intelligence}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-redis_dev_pass}@redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:-minioadmin}
       - S3_SECRET_KEY=${S3_SECRET_KEY:-minioadmin}
       - S3_BUCKET_NAME=${S3_BUCKET_NAME:-uae-documents}
       - STRICT_LOCAL_ONLY=${STRICT_LOCAL_ONLY:-true}
-      - SECRET_KEY=${SECRET_KEY}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - LOCAL_STORAGE_DIR=/data/sovereign_storage
+      - S3_SERVER_SIDE_ENCRYPTION=${S3_SERVER_SIDE_ENCRYPTION:-}
+      - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+      - DOCS_LLM_MODEL=${DOCS_LLM_MODEL:-qwen2.5:3b}
+      - SECRET_KEY=${SECRET_KEY:-}
       - PLATFORM_ADMIN_API_KEY=${PLATFORM_ADMIN_API_KEY:-}
       - WEBHOOK_SIGNING_SECRET=${WEBHOOK_SIGNING_SECRET:-}
-      - SEED_DEFAULTS=${SEED_DEFAULTS:-true}
+      - WEBHOOK_DISPATCH_ENABLED=${WEBHOOK_DISPATCH_ENABLED:-false}
+      - WEBHOOK_ALLOWED_HOSTS=${WEBHOOK_ALLOWED_HOSTS:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       - MODEL_PROVIDER_BACKEND=${MODEL_PROVIDER_BACKEND:-local}
     ports:
-      - "8000:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
     volumes:
       - shared_storage:/data/sovereign_storage
     depends_on:
@@ -109,13 +118,23 @@ services:
     command: python -m app.worker.cli
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_secure_pass}@postgres:5432/${POSTGRES_DB:-uae_doc_intelligence}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-redis_dev_pass}@redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:-minioadmin}
       - S3_SECRET_KEY=${S3_SECRET_KEY:-minioadmin}
       - S3_BUCKET_NAME=${S3_BUCKET_NAME:-uae-documents}
       - STRICT_LOCAL_ONLY=${STRICT_LOCAL_ONLY:-true}
-      - SECRET_KEY=${SECRET_KEY}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - DEMO_MODE=${DEMO_MODE:-true}
+      - LOCAL_STORAGE_DIR=/data/sovereign_storage
+      - S3_SERVER_SIDE_ENCRYPTION=${S3_SERVER_SIDE_ENCRYPTION:-}
+      - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+      - DOCS_LLM_MODEL=${DOCS_LLM_MODEL:-qwen2.5:3b}
+      - SECRET_KEY=${SECRET_KEY:-}
+      - PLATFORM_ADMIN_API_KEY=${PLATFORM_ADMIN_API_KEY:-}
+      - WEBHOOK_SIGNING_SECRET=${WEBHOOK_SIGNING_SECRET:-}
+      - WEBHOOK_DISPATCH_ENABLED=${WEBHOOK_DISPATCH_ENABLED:-false}
+      - WEBHOOK_ALLOWED_HOSTS=${WEBHOOK_ALLOWED_HOSTS:-}
       - MODEL_PROVIDER_BACKEND=${MODEL_PROVIDER_BACKEND:-local}
     volumes:
       - shared_storage:/data/sovereign_storage
@@ -129,17 +148,24 @@ services:
       minio-init:
         condition: service_completed_successfully
 
+  # Language model for "Ask documents". Pull a model once:
+  #   docker compose exec ollama ollama pull qwen2.5:3b
+  ollama:
+    image: ollama/ollama:latest
+    container_name: docsmvp_ollama
+    volumes:
+      - ollama_data:/root/.ollama
+
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+        BACKEND_INTERNAL_URL: http://backend:8000
     container_name: docsmvp_frontend
-    environment:
-      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
-      - "3000:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:3000:3000"
     depends_on:
       - backend
 
@@ -148,3 +174,4 @@ volumes:
   redis_data:
   minio_data:
   shared_storage:
+  ollama_data:

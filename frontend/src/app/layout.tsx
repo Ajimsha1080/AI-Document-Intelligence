@@ -1,11 +1,14 @@
 import type { Metadata } from "next";
+// Fonts are bundled: the browser never contacts a font CDN
+import "@fontsource-variable/inter";
+import "@fontsource-variable/noto-sans-arabic";
 import "./globals.css";
 import { AppProvider } from "@/context/AppContext";
 
 export const metadata: Metadata = {
-  title: "DocIntel | UAE Sovereign Document Intelligence Platform",
+  title: "DocIntel | Document intelligence for the UAE",
   description:
-    "Multi-tenant Document Intelligence SaaS tailored for UAE Banking, KYC, and Trade Compliance. 100% In-Country Sovereign Data Boundary.",
+    "Reads, checks and answers questions about Arabic and English business documents.",
 };
 
 export default function RootLayout({

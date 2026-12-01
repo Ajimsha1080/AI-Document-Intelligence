@@ -3,10 +3,30 @@ import io
 import json
 import re
 import textwrap
+import threading
 import zipfile
+from functools import lru_cache
 import xml.etree.ElementTree as ET
 from typing import List, Optional, Tuple
+import arabic_reshaper
+from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from app.core.config import settings
+
+# pdfium is not thread-safe: every use must hold this lock
+PDFIUM_LOCK = threading.RLock()
+
+# Pillow refuses images above twice this size and warns above it
+Image.MAX_IMAGE_PIXELS = settings.MAX_IMAGE_PIXELS
+
+# Layout of rendered text pages, shared with token positions so highlights line up
+TEXT_PAGE_WIDTH, TEXT_PAGE_HEIGHT = 1240, 1754
+TEXT_LEFT, TEXT_TOP, TEXT_LINE_HEIGHT, TEXT_FONT_SIZE = 48, 112, 34, 21
+
+
+class UnsafeDocumentError(ValueError):
+    """Document would exhaust resources or contains active XML constructs."""
 
 OOXML_WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 OOXML_EXCEL_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -35,6 +55,27 @@ IMAGE_MIME_TYPES = {
     "image/bmp",
     "image/gif",
 }
+
+
+def check_office_archive(content: bytes) -> None:
+    """Rejects ZIP bombs before anything is decompressed."""
+    limit = settings.MAX_UNCOMPRESSED_OFFICE_MB * 1024 * 1024
+    with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > 5000 or sum(i.file_size for i in infos) > limit:
+            raise UnsafeDocumentError("Office document expands beyond the permitted size")
+
+
+def _read_xml(zf: zipfile.ZipFile, name: str) -> ET.Element:
+    limit = settings.MAX_UNCOMPRESSED_OFFICE_MB * 1024 * 1024
+    # Headers can lie about file_size, so bound the actual read too
+    with zf.open(name) as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise UnsafeDocumentError("Office document expands beyond the permitted size")
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise UnsafeDocumentError("Office document contains a forbidden XML declaration")
+    return ET.fromstring(data)
 
 
 def detect_ooxml_mime(content: bytes) -> Optional[str]:
@@ -110,8 +151,7 @@ def _paginate_lines(lines: List[str], max_chars: int = 92, lines_per_page: int =
 def _extract_docx_pages(content: bytes) -> List[str]:
     lines: List[str] = []
     with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
-        xml_bytes = zf.read("word/document.xml")
-    root = ET.fromstring(xml_bytes)
+        root = _read_xml(zf, "word/document.xml")
 
     def local_tag(elem: ET.Element) -> str:
         return elem.tag.rsplit("}", 1)[-1]
@@ -144,7 +184,7 @@ def _extract_xlsx_pages(content: bytes) -> List[str]:
         names = set(zf.namelist())
         shared_strings: List[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = _read_xml(zf, "xl/sharedStrings.xml")
             for si in ss_root:
                 parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
                 shared_strings.append("".join(parts))
@@ -153,11 +193,12 @@ def _extract_xlsx_pages(content: bytes) -> List[str]:
             n for n in names
             if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)
         )
+        sheet_files.sort(key=lambda n: int(re.findall(r"sheet(\d+)\.xml$", n)[0]))
         if not sheet_files:
             return ["(Empty workbook)"]
 
         for s_idx, sheet_name in enumerate(sheet_files, start=1):
-            s_root = ET.fromstring(zf.read(sheet_name))
+            s_root = _read_xml(zf, sheet_name)
             rows_lines: List[str] = [f"=== Worksheet {s_idx} ({sheet_name.rsplit('/', 1)[-1]}) ===", ""]
             for row in s_root.iter():
                 if not row.tag.endswith("}row"):
@@ -203,7 +244,7 @@ def _extract_pptx_pages(content: bytes) -> List[str]:
         ]
         slide_files.sort(key=lambda s: int(re.findall(r"slide(\d+)\.xml$", s)[0]))
         for idx, slide_path in enumerate(slide_files, start=1):
-            root = ET.fromstring(zf.read(slide_path))
+            root = _read_xml(zf, slide_path)
             lines = [f"=== Slide {idx} ===", ""]
             for p_elem in root.iter():
                 if p_elem.tag.endswith("}p"):
@@ -266,16 +307,17 @@ def extract_structured_pages_text(
     return _paginate_lines(decoded.splitlines())
 
 
+@lru_cache(maxsize=8)
 def _load_preview_font(size: int) -> ImageFont.ImageFont:
     candidates = [
-        "C:/Windows/Fonts/consola.ttf",
+        # Fonts with Arabic glyphs first
         "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     ]
     for path in candidates:
         try:
-            return ImageFont.truetype(path, size=size)
+            return ImageFont.truetype(path, size=size, layout_engine=ImageFont.Layout.BASIC)
         except Exception:
             continue
     return ImageFont.load_default()
@@ -288,33 +330,67 @@ def render_text_page_to_png(
     title: str = "",
 ) -> bytes:
     """Renders a structured text/Office page onto a crisp A4 white PNG image."""
-    width, height = 1240, 1754
+    width, height = TEXT_PAGE_WIDTH, TEXT_PAGE_HEIGHT
     img = Image.new("RGB", (width, height), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
 
     header_font = _load_preview_font(20)
-    body_font = _load_preview_font(21)
+    body_font = _load_preview_font(TEXT_FONT_SIZE)
 
     # Header strip
     draw.rectangle([(0, 0), (width, 76)], fill=(244, 244, 245))
     draw.line([(0, 76), (width, 76)], fill=(228, 228, 231), width=2)
-    header_label = (title or "Document Preview")[:64]
+    header_label = display_text((title or "Document Preview")[:64])
     draw.text((48, 26), header_label, fill=(24, 24, 27), font=header_font)
     page_label = f"Page {page_number} of {max(1, total_pages)}"
     draw.text((width - 210, 26), page_label, fill=(113, 113, 122), font=header_font)
 
     # Body text
-    y = 112
-    line_height = 34
+    y = TEXT_TOP
     for line in page_text.splitlines():
         if y > height - 64:
             break
-        draw.text((48, y), line, fill=(24, 24, 27), font=body_font)
-        y += line_height
+        draw.text((TEXT_LEFT, y), display_text(line), fill=(24, 24, 27), font=body_font)
+        y += TEXT_LINE_HEIGHT
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+_RTL = re.compile(r"[\u0590-\u08FF]")
+
+
+def display_text(line: str) -> str:
+    """Joins and orders right-to-left text for drawing (the font layout engine does not)."""
+    return get_display(arabic_reshaper.reshape(line)) if _RTL.search(line) else line
+
+
+def layout_text_page(page_text: str) -> List[dict]:
+    """Word positions (normalized 0-1) exactly where render_text_page_to_png draws them."""
+    font = _load_preview_font(TEXT_FONT_SIZE)
+    words: List[dict] = []
+    for line_idx, line in enumerate(page_text.splitlines()):
+        y = TEXT_TOP + line_idx * TEXT_LINE_HEIGHT
+        if y > TEXT_PAGE_HEIGHT - 64:
+            break
+        rtl_width = font.getlength(display_text(line)) if _RTL.search(line) else None
+        for match in re.finditer(r"\S+", line):
+            if rtl_width is not None:
+                # Reordered lines: highlight the whole line rather than guess word positions
+                x0, x1 = TEXT_LEFT, TEXT_LEFT + rtl_width
+            else:
+                x0 = TEXT_LEFT + font.getlength(line[:match.start()])
+                x1 = x0 + font.getlength(match.group(0))
+            words.append({
+                "text": match.group(0),
+                "line": line_idx,
+                "x": min(1.0, x0 / TEXT_PAGE_WIDTH),
+                "y": y / TEXT_PAGE_HEIGHT,
+                "width": max(0.001, min(1.0, x1 / TEXT_PAGE_WIDTH) - min(1.0, x0 / TEXT_PAGE_WIDTH)),
+                "height": (TEXT_FONT_SIZE + 4) / TEXT_PAGE_HEIGHT,
+            })
+    return words
 
 
 def get_document_page_count(
@@ -326,8 +402,12 @@ def get_document_page_count(
     if content.startswith(b"%PDF") or mime_type == "application/pdf":
         try:
             import pypdfium2 as pdfium
-            pdf_doc = pdfium.PdfDocument(content)
-            return max(1, len(pdf_doc))
+            with PDFIUM_LOCK:
+                pdf_doc = pdfium.PdfDocument(content)
+                try:
+                    return max(1, len(pdf_doc))
+                finally:
+                    pdf_doc.close()
         except Exception:
             return 1
 
@@ -342,6 +422,12 @@ def get_document_page_count(
         return 1
 
 
+def safe_render_scale(pdf_page, wanted: float) -> float:
+    """Caps rendering so oversized pages cannot exhaust memory."""
+    longest = max(1.0, *pdf_page.get_size())
+    return min(wanted, settings.MAX_RENDER_DIMENSION / longest)
+
+
 def render_document_page_png(
     content: bytes,
     page: int = 1,
@@ -354,11 +440,15 @@ def render_document_page_png(
     """
     if content.startswith(b"%PDF") or mime_type == "application/pdf":
         import pypdfium2 as pdfium
-        pdf = pdfium.PdfDocument(content)
-        if len(pdf) == 0:
-            raise ValueError("PDF has no pages")
-        page_idx = max(0, min(page - 1, len(pdf) - 1))
-        pil_image = pdf[page_idx].render(scale=2.5).to_pil()
+        with PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(content)
+            try:
+                if len(pdf) == 0:
+                    raise ValueError("PDF has no pages")
+                pdf_page = pdf[max(0, min(page - 1, len(pdf) - 1))]
+                pil_image = pdf_page.render(scale=safe_render_scale(pdf_page, 2.5)).to_pil().copy()
+            finally:
+                pdf.close()
         buf = io.BytesIO()
         pil_image.save(buf, format="PNG")
         return buf.getvalue(), pil_image.width, pil_image.height
@@ -373,7 +463,7 @@ def render_document_page_png(
             total_pages=total,
             title=filename,
         )
-        return png_bytes, 1240, 1754
+        return png_bytes, TEXT_PAGE_WIDTH, TEXT_PAGE_HEIGHT
 
     with Image.open(io.BytesIO(content)) as img:
         n_frames = max(1, int(getattr(img, "n_frames", 1)))

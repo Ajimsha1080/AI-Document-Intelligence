@@ -24,7 +24,7 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
-  const { setCurrentScreen, documents, setSelectedDocumentId, language, setIsUploadModalOpen } = useApp();
+  const { setCurrentScreen, documents, setSelectedDocumentId, language, setIsUploadModalOpen, userRole } = useApp();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -35,21 +35,21 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     { id: "review", label: "Review Queue (HITL)", labelAr: "طابور المراجعة والتدقيق", icon: CheckSquare, screen: "review" as ScreenId, desc: "Human-in-the-loop field validation and visual bounding boxes" },
     { id: "ask", label: "Ask Documents (Sovereign RAG)", labelAr: "استعلام المستندات (الذكاء السيادي)", icon: Sparkles, screen: "ask" as ScreenId, desc: "Grounded conversational query across approved archives" },
     { id: "schemas", label: "Document Types & Schemas", labelAr: "أنواع المستندات والمخططات", icon: FileCode2, screen: "schemas" as ScreenId, desc: "Field extraction definitions, thresholds, and cross-checks" },
-    { id: "governance", label: "Audit, Access & Retention", labelAr: "سجل التدقيق والحوكمة", icon: History, screen: "governance" as ScreenId, desc: "Immutable tamper-evident trails and sovereign retention sweepers" },
+    { id: "governance", label: "Audit, Access & Retention", labelAr: "سجل التدقيق والحوكمة", icon: History, screen: "governance" as ScreenId, desc: "Append-only audit trail, API keys and retention" },
     { id: "team", label: "Team & Roles", labelAr: "فريق العمل والصلاحيات", icon: Users, screen: "team" as ScreenId, desc: "RBAC tenant members and API credential keys" },
-    { id: "welcome", label: "Getting Started & Samples", labelAr: "دليل البدء والمستندات التجريبية", icon: Shield, screen: "welcome" as ScreenId, desc: "Platform onboarding and sample Emirates ID / Trade licenses" },
-    { id: "landing", label: "Landing Showcase", labelAr: "صفحة العرض الرئيسية", icon: ArrowRight, screen: "landing" as ScreenId, desc: "Sovereign platform architecture overview and live metrics" },
+    { id: "welcome", label: "Getting Started", labelAr: "دليل البدء والمستندات التجريبية", icon: Shield, screen: "welcome" as ScreenId, desc: "A short tour of the workspace" },
+    { id: "landing", label: "Landing Showcase", labelAr: "صفحة العرض الرئيسية", icon: ArrowRight, screen: "landing" as ScreenId, desc: "Product overview" },
   ], []);
 
   const filteredNav = useMemo(
     () =>
-      navCommands.filter(
+      navCommands.filter((c) => userRole === "admin" || (c.id !== "governance" && c.id !== "team")).filter(
         (c) =>
           c.label.toLowerCase().includes(query.toLowerCase()) ||
           c.labelAr.includes(query) ||
           c.desc.toLowerCase().includes(query.toLowerCase())
       ),
-    [navCommands, query]
+    [navCommands, query, userRole]
   );
 
   const filteredDocs = useMemo(
@@ -76,6 +76,10 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     setSelectedIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    if (isOpen) setQuery("");
+  }, [isOpen]);
+
   const handleSelectScreen = useCallback((screen: ScreenId) => {
     setCurrentScreen(screen);
     onClose();
@@ -90,7 +94,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const handleExecuteSelected = useCallback(() => {
     if (selectedIndex === 0) {
       onClose();
-      setIsUploadModalOpen(true);
+      if (userRole !== "viewer") setIsUploadModalOpen(true);
       return;
     }
 
@@ -104,15 +108,10 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     if (docIndex >= 0 && docIndex < filteredDocs.length) {
       handleSelectDoc(filteredDocs[docIndex].id);
     }
-  }, [selectedIndex, onClose, setIsUploadModalOpen, filteredNav, handleSelectScreen, filteredDocs, handleSelectDoc]);
+  }, [selectedIndex, onClose, setIsUploadModalOpen, userRole, filteredNav, handleSelectScreen, filteredDocs, handleSelectDoc]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (isOpen) onClose();
-      }
-
       if (!isOpen) return;
 
       if (e.key === "Escape") {

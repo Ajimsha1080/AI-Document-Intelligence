@@ -16,7 +16,7 @@ This platform is a multi-tenant Document Intelligence SaaS tailored for the Unit
 3. **Cross-Border Leakage Prevention**:
    - Default setting: `STRICT_LOCAL_ONLY = true`.
    - Zero external cloud OCR/LLM API calls by default.
-   - All fonts, assets, and dependencies are bundled locally (no external CDNs).
+   - Fonts and assets are bundled in the frontend (no external CDNs).
    - Zero foreign SaaS telemetry/analytics (no external Datadog, Sentry, or Google Analytics sending document payloads).
 
 ---
@@ -28,7 +28,6 @@ flowchart TD
     subgraph ClientLayer ["Client & Ingestion Layer"]
         UI["Next.js Bilingual Web UI (LTR/RTL)\nEnglish / Arabic"]
         REST["FastAPI REST Clients / Webhooks"]
-        EMAIL["Email Ingestion Gateway (Local Postfix/Stub)"]
     end
 
     subgraph SecurityBoundary ["Security & Compliance Perimeter (UAE In-Country)"]
@@ -41,12 +40,12 @@ flowchart TD
 
         subgraph ModelLayer ["Swappable Model Engine Interface"]
             IFACE["ModelProvider Protocol / ABC"]
-            LOCAL["Local In-Cluster Adapter\n(PaddleOCR / Tesseract / Local Transformer / vLLM)"]
-            IN_REGION["UAE In-Region Cloud Adapter\n(Azure UAE North / AWS me-central-1 UAE)"]
+            LOCAL["Local In-Cluster Adapter\n(Tesseract)"]
+            IN_REGION["UAE In-Region Cloud Adapter\n(not implemented)"]
         end
 
         subgraph StorageLayer ["Data & Storage Layer (Encrypted at Rest)"]
-            POSTGRES[("PostgreSQL 16 + pgvector\n- Row-Level Tenant Isolation\n- Immutable Audit Logs\n- Configurable Document Schemas")]
+            POSTGRES[("PostgreSQL 16 + pgvector\n- Query-Level Tenant Isolation\n- Immutable Audit Logs\n- Configurable Document Schemas")]
             REDIS[("Redis 7 (In-Country)\n- Async Queue & Cache")]
             MINIO[("S3-Compatible Object Store (MinIO/Local S3)\n- Encrypted Document Blobs & Pages")]
         end
@@ -54,7 +53,6 @@ flowchart TD
 
     UI --> INGRESS
     REST --> INGRESS
-    EMAIL --> INGRESS
     INGRESS --> API
     API --> POSTGRES
     API --> MINIO
@@ -75,7 +73,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Model Provider Calls** (OpenAI, Gemini US, Anthropic) | **CRITICAL** | Data transmitted outside UAE borders in violation of PDPL. | `ModelProvider` abstraction with strict policy guard: only local open models or UAE in-region private endpoints allowed. Hard-blocked via environment validation. |
 | **Telemetry / Log Shipping** (Sentry, Datadog cloud) | **HIGH** | Error stack traces may leak Emirates ID, names, addresses abroad. | Self-hosted OpenTelemetry and local audit log table. Document contents never logged in raw application logs. |
-| **Frontend CDN Assets** (Google Fonts, unpkg) | **MEDIUM** | Browser requests leak client IP addresses and user metadata abroad. | All fonts (Cairo, Tajawal, Inter) and assets are bundled in the frontend container. |
+| **Frontend CDN Assets** (Google Fonts, unpkg) | **MEDIUM** | Browser requests leak client IP addresses and user metadata abroad. | All fonts (Inter, Noto Sans Arabic) and assets are bundled in the frontend container. |
 | **Third-Party Email / SMS APIs** (SendGrid, Twilio) | **HIGH** | Notification payloads contain customer names and document references. | Local UAE SMTP gateway or sovereign SMS aggregator. |
 
 ---
@@ -84,13 +82,11 @@ flowchart TD
 
 1. **Logical Separation with Query-Layer Enforcement**:
    - Every single persistent table contains `tenant_id: UUID`.
-   - The FastAPI dependency `get_tenant_context()` extracts the tenant identity from authenticated JWT claims or API key metadata.
-   - Database queries automatically apply `.filter(Model.tenant_id == tenant_context.id)`.
-   - Helper base query wrapper prevents accidental cross-tenant leaks.
-2. **PostgreSQL Row-Level Security (RLS) Ready**:
-   - Connection sessions set `SET LOCAL app.current_tenant_id = '...'` before query execution, enabling PostgreSQL kernel-level row filtering.
+   - `get_current_actor()` takes the tenant from the authenticated user or API key.
+   - Every query filters on that tenant explicitly.
+2. **PostgreSQL Row-Level Security**: not implemented.
 3. **Storage Isolation**:
-   - Object storage paths are strictly prefixed: `/{tenant_id}/documents/{document_id}/{filename}`.
+   - Object storage paths are strictly prefixed: `/{tenant_id}/{document_id}/original{ext}`.
 
 ---
 
@@ -112,7 +108,8 @@ flowchart TD
 
 ### 6. Immutable Audit Log Architecture
 
-- Every read, write, export, correction, and deletion triggers an audit event.
+- Views, downloads, questions, writes, exports, corrections and deletions trigger an audit event.
+- Append-only: the ORM and database triggers reject updates and deletes.
 - Stored in `audit_logs` table.
 - Contains:
   - `tenant_id`: Tenant context
@@ -138,7 +135,4 @@ class ModelProvider(Protocol):
     async def extract_fields(self, image_bytes: bytes, schema: dict) -> ExtractionResult: ...
 ```
 
-Adapters implemented:
-1. `LocalModelAdapter`: Air-gapped, runs in-cluster (e.g. PaddleOCR / Tesseract / LayoutLM / local vLLM).
-2. `UAEInRegionCloudAdapter`: Connects strictly to verified UAE data-center endpoints (Azure UAE North, AWS UAE me-central-1) via private endpoints.
-3. `MockTestAdapter`: Deterministic synthetic tests for Emirates ID and Trade Licenses without GPU requirements.
+Implemented: `LocalOCRAdapter` (Tesseract, in process). The interface allows an in-region cloud adapter; none exists yet.

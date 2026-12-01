@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 from typing import Optional
 from datetime import datetime
 from app.core.rbac import UserRole
@@ -8,15 +8,22 @@ class UserBase(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=255)
     role: UserRole = UserRole.REVIEWER
 
+def _check_password_bytes(v: Optional[str]) -> Optional[str]:
+    # bcrypt only accepts 72 bytes
+    if v is not None and len(v.encode("utf-8")) > 72:
+        raise ValueError("Password must be at most 72 bytes")
+    return v
+
 class UserCreate(UserBase):
     password: str = Field(..., min_length=8)
-    tenant_id: Optional[str] = None # When created by superadmin or during tenant onboarding
+    _password_bytes = field_validator("password")(_check_password_bytes)
 
 class UserUpdate(BaseModel):
     full_name: Optional[str] = None
     role: Optional[UserRole] = None
     is_active: Optional[bool] = None
     password: Optional[str] = Field(None, min_length=8)
+    _password_bytes = field_validator("password")(_check_password_bytes)
 
 class UserResponse(UserBase):
     id: str

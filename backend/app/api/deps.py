@@ -1,18 +1,24 @@
-from typing import AsyncGenerator, Optional
+from typing import Optional
 import hashlib
+import time
+import threading
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, status, Header, Request, Query
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.core.database import get_db
-from app.core.security import decode_access_token
-from app.core.rbac import Permission, has_permission, UserRole
+from app.core.security import decode_access_token, password_fingerprint
+from app.core.rbac import Permission, has_permission
 from app.models.user import User, ApiKey
 from app.models.tenant import Tenant
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+bearer_scheme = HTTPBearer(auto_error=False)
+
+STREAM_SCOPE = "sse_stream"
+STREAM_TOKEN_SECONDS = 60
+
 
 class AuthenticatedActor:
     def __init__(
@@ -29,174 +35,151 @@ class AuthenticatedActor:
         self.email = email
         self.is_api_client = is_api_client
 
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _require_active_tenant(db: AsyncSession, tenant_id: str) -> None:
+    tenant = await db.get(Tenant, tenant_id)
+    if not tenant or not tenant.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant inactive or suspended")
+
+
+async def _actor_from_api_key(db: AsyncSession, key: Optional[ApiKey]) -> AuthenticatedActor:
+    if not key or not key.is_active:
+        raise _unauthorized("Invalid or expired API key")
+    if key.expires_at:
+        exp = key.expires_at if key.expires_at.tzinfo else key.expires_at.replace(tzinfo=timezone.utc)
+        if exp < datetime.now(timezone.utc):
+            raise _unauthorized("Invalid or expired API key")
+    await _require_active_tenant(db, key.tenant_id)
+    return AuthenticatedActor(
+        id=key.id,
+        tenant_id=key.tenant_id,
+        role=key.role,
+        email=f"apikey:{key.prefix}",
+        is_api_client=True,
+    )
+
+
+async def _actor_from_user(db: AsyncSession, user_id: str, tenant_id: str, fingerprint: Optional[str]) -> AuthenticatedActor:
+    stmt = select(User).where(User.id == user_id, User.tenant_id == tenant_id, User.is_active == True)
+    user = (await db.execute(stmt)).scalar_one_or_none()
+    if not user:
+        raise _unauthorized("User not found or deactivated")
+    if fingerprint != password_fingerprint(user.hashed_password):
+        raise _unauthorized("Session is no longer valid")
+    await _require_active_tenant(db, tenant_id)
+    return AuthenticatedActor(id=user.id, tenant_id=user.tenant_id, role=user.role, email=user.email)
+
+
+def _decode(token: str) -> dict:
+    try:
+        payload = decode_access_token(token)
+    except Exception:
+        raise _unauthorized("Could not validate credentials")
+    if not payload.get("sub") or not payload.get("tenant_id"):
+        raise _unauthorized("Invalid token claims")
+    return payload
+
+
 async def get_current_actor(
     request: Request,
-    token: Optional[str] = Depends(oauth2_scheme),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     db: AsyncSession = Depends(get_db)
 ) -> AuthenticatedActor:
-    """
-    Authenticates either a user via JWT bearer token or an external client via X-API-Key.
-    Enforces tenant context directly.
-    """
-    # 1. Check API Key
+    """Authenticates a user (session JWT) or an external client (X-API-Key) and sets the tenant context."""
     if x_api_key:
         key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
-        stmt = select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active == True)
-        result = await db.execute(stmt)
-        api_key_obj = result.scalar_one_or_none()
-        if not api_key_obj:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired API key",
-            )
-        if api_key_obj.expires_at:
-            exp = api_key_obj.expires_at
-            if exp.tzinfo is None:
-                exp = exp.replace(tzinfo=timezone.utc)
-            if exp < datetime.now(timezone.utc):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired API key",
-                )
-        # Verify tenant is active
-        tenant = await db.get(Tenant, api_key_obj.tenant_id)
-        if not tenant or not tenant.is_active:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant inactive or suspended")
-            
-        return AuthenticatedActor(
-            id=api_key_obj.id,
-            tenant_id=api_key_obj.tenant_id,
-            role=api_key_obj.role,
-            email=f"apikey:{api_key_obj.prefix}",
-            is_api_client=True
-        )
+        stmt = select(ApiKey).where(ApiKey.key_hash == key_hash)
+        return await _actor_from_api_key(db, (await db.execute(stmt)).scalar_one_or_none())
 
-    # 2. Check JWT Bearer Token (strictly from Authorization header, never from URL query)
-    effective_token = token
-    if not effective_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authentication credentials (Bearer token or X-API-Key required)",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    if not credentials:
+        raise _unauthorized("Missing authentication credentials (Bearer token or X-API-Key required)")
 
+    payload = _decode(credentials.credentials)
+    # Scoped tokens (e.g. SSE) travel in URLs and must never work as a session
+    if payload.get("scope"):
+        raise _unauthorized("This token cannot be used for API access")
+    return await _actor_from_user(db, payload["sub"], payload["tenant_id"], payload.get("pwd"))
+
+
+_used_stream_tokens: dict = {}
+_used_lock = threading.Lock()
+
+
+def _consume_stream_token(jti: str) -> bool:
+    """Returns True the first time a token id is seen, False afterwards."""
     try:
-        payload = decode_access_token(effective_token)
-        user_id: str = payload.get("sub")
-        tenant_id: str = payload.get("tenant_id")
-        role: str = payload.get("role")
-        if not user_id or not tenant_id:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token claims")
+        from app.worker.queue import get_redis_client
+        client = get_redis_client()
+        if client:
+            return bool(client.set(f"stream-token:{jti}", "1", nx=True, ex=STREAM_TOKEN_SECONDS * 2))
     except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
+        pass
+    now = time.time()
+    with _used_lock:
+        for old in [k for k, exp in _used_stream_tokens.items() if exp < now]:
+            del _used_stream_tokens[old]
+        if jti in _used_stream_tokens:
+            return False
+        _used_stream_tokens[jti] = now + STREAM_TOKEN_SECONDS * 2
+        return True
 
-    # Verify user exists in database and belongs to the given tenant
-    stmt = select(User).where(User.id == user_id, User.tenant_id == tenant_id, User.is_active == True)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or deactivated")
-
-    # Verify tenant is active
-    tenant = await db.get(Tenant, tenant_id)
-    if not tenant or not tenant.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant inactive or suspended")
-
-    return AuthenticatedActor(
-        id=user.id,
-        tenant_id=user.tenant_id,
-        role=user.role,
-        email=user.email,
-        is_api_client=False
-    )
 
 async def get_stream_actor(
-    request: Request,
     token: Optional[str] = Query(None),
-    header_token: Optional[str] = Depends(oauth2_scheme),
-    db: AsyncSession = Depends(get_db)
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    # Function scope: the session is returned to the pool before the (long) stream starts
+    db: AsyncSession = Depends(get_db, scope="function")
 ) -> AuthenticatedActor:
-    """
-    Validates either a Bearer token or a 60-second single-purpose stream token (?token=...)
-    specifically created for SSE connections via POST /api/v1/auth/stream-token.
-    Standard full-access JWTs in query params are strictly rejected.
-    """
-    raw_token = header_token or token
-    if not raw_token:
+    """Accepts a session Bearer header, or a single-use 60-second ?token= from POST /auth/stream-token."""
+    if credentials:
+        payload = _decode(credentials.credentials)
+        if payload.get("scope"):
+            raise _unauthorized("Stream tokens must be passed as a query parameter")
+        return await _actor_from_user(db, payload["sub"], payload["tenant_id"], payload.get("pwd"))
+
+    if not token:
+        raise _unauthorized("Missing stream token or Authorization header")
+    payload = _decode(token)
+    if payload.get("scope") != STREAM_SCOPE or not payload.get("jti"):
+        raise _unauthorized("Query parameter tokens must be issued via /auth/stream-token")
+    if not _consume_stream_token(payload["jti"]):
+        raise _unauthorized("Stream token already used")
+
+    if payload.get("kind") == "api_key":
+        key = await db.get(ApiKey, payload["sub"])
+        if key and key.tenant_id != payload["tenant_id"]:
+            key = None
+        return await _actor_from_api_key(db, key)
+    return await _actor_from_user(db, payload["sub"], payload["tenant_id"], payload.get("pwd"))
+
+
+def _check(actor: AuthenticatedActor, permission: Permission) -> AuthenticatedActor:
+    if not has_permission(actor.role, permission):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing stream token or Authorization header"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: Role '{actor.role}' lacks permission '{permission.value}'"
         )
+    return actor
 
-    try:
-        payload = decode_access_token(raw_token)
-        user_id: str = payload.get("sub")
-        tenant_id: str = payload.get("tenant_id")
-        role: str = payload.get("role")
-        scope: Optional[str] = payload.get("scope")
-
-        # If passed via query param, it MUST have scope == 'sse_stream'
-        if token and not header_token and scope != "sse_stream":
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Security violation: Query parameter tokens must be stream tokens issued via /auth/stream-token"
-            )
-
-        if not user_id or not tenant_id:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid stream token claims")
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate stream token")
-
-    stmt = select(User).where(User.id == user_id, User.tenant_id == tenant_id, User.is_active == True)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or deactivated")
-
-    tenant = await db.get(Tenant, tenant_id)
-    if not tenant or not tenant.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant inactive or suspended")
-
-    return AuthenticatedActor(
-        id=user.id,
-        tenant_id=user.tenant_id,
-        role=user.role,
-        email=user.email,
-        is_api_client=False
-    )
 
 def require_permission(permission: Permission):
-    """Dependency factory checking if authenticated actor has required RBAC permission."""
+    """Dependency factory checking if the authenticated actor has the required RBAC permission."""
     async def permission_checker(actor: AuthenticatedActor = Depends(get_current_actor)) -> AuthenticatedActor:
-        if not has_permission(actor.role, permission):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied: Role '{actor.role}' lacks permission '{permission.value}'"
-            )
-        return actor
+        return _check(actor, permission)
     return permission_checker
+
 
 def require_stream_permission(permission: Permission):
-    """Dependency factory checking if SSE stream actor has required RBAC permission."""
+    """Dependency factory checking if the SSE stream actor has the required RBAC permission."""
     async def permission_checker(actor: AuthenticatedActor = Depends(get_stream_actor)) -> AuthenticatedActor:
-        if not has_permission(actor.role, permission):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied: Role '{actor.role}' lacks permission '{permission.value}'"
-            )
-        return actor
+        return _check(actor, permission)
     return permission_checker
-
-def require_role(*roles: str):
-    """Dependency factory verifying actor belongs to one of the authorized roles."""
-    async def role_checker(actor: AuthenticatedActor = Depends(get_current_actor)) -> AuthenticatedActor:
-        if actor.role not in roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied: Requires role in {roles}, but actor has role '{actor.role}'"
-            )
-        return actor
-    return role_checker

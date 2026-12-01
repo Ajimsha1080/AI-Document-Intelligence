@@ -13,7 +13,7 @@ app.prepare().then(() => {
   const server = http.createServer((req, res) => {
     handle(req, res);
   });
-  server.listen(port, '0.0.0.0', (err) => {
+  server.listen(port, process.env.HOST || '127.0.0.1', (err) => {
     if (err) {
       console.error(`Failed to start server on port ${port}:`, err);
       process.exit(1);

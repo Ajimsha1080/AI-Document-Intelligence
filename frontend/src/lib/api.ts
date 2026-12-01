@@ -7,6 +7,7 @@ import {
   DocumentTypeSchema,
   SystemUser,
   ApiKeyItem,
+  ValidationRuleDefinition,
 } from "@/types";
 
 export interface PipelineStageEvent {
@@ -23,81 +24,77 @@ export interface PipelineStageEvent {
 
 export const STORAGE_KEY_TOKEN = "sanad_access_token";
 
-export const API_BASE =
-  (process.env.NEXT_PUBLIC_API_URL && !process.env.NEXT_PUBLIC_API_URL.includes("localhost") && !process.env.NEXT_PUBLIC_API_URL.includes("127.0.0.1"))
-    ? process.env.NEXT_PUBLIC_API_URL
-    : typeof window !== "undefined"
-      ? `${window.location.protocol}//${window.location.hostname || "127.0.0.1"}:8000`
-      : (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000");
+// Same-origin by default: Next.js proxies /api/v1 to the backend (see next.config.mjs).
+// Set NEXT_PUBLIC_API_URL only when the API lives on another public host.
+// A loopback URL would only work in a browser on the server itself, so it falls back to the proxy.
+const configuredApi = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+export const API_BASE = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:|$)/.test(configuredApi) ? "" : configuredApi;
 
-export function isTokenValid(token: string | null): boolean {
-  if (!token) return false;
+function storedToken(): string | null {
+  return typeof window === "undefined" ? null : localStorage.getItem(STORAGE_KEY_TOKEN);
+}
+
+function isExpired(token: string): boolean {
   try {
-    const parts = token.split(".");
-    if (parts.length !== 3) return false;
-    const payload = JSON.parse(atob(parts[1]));
-    if (!payload.exp) return true;
-    return payload.exp * 1000 > Date.now() + 30000;
+    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return typeof payload.exp === "number" && payload.exp * 1000 < Date.now() + 30000;
   } catch {
-    return false;
+    return true;
   }
 }
 
-let _refreshPromise: Promise<string | null> | null = null;
-
-export async function ensureValidToken(): Promise<string | null> {
-  if (typeof window === "undefined") return null;
-  const currentToken = localStorage.getItem(STORAGE_KEY_TOKEN);
-  if (isTokenValid(currentToken)) {
-    return currentToken;
-  }
-
-  if (_refreshPromise) {
-    return _refreshPromise;
-  }
-
-  _refreshPromise = (async () => {
-    try {
-      const res = await api.auth.login("admin@alhilal-demo.ae", "AdminSecurePass2026!");
-      return res.access_token;
-    } catch (e) {
-      console.warn("Auto-session renewal failed:", e);
-      return null;
-    } finally {
-      _refreshPromise = null;
-    }
-  })();
-
-  return _refreshPromise;
+function endSession() {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(STORAGE_KEY_TOKEN);
+  window.dispatchEvent(new CustomEvent("sanad:unauthorized"));
 }
 
-export function getAuthHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem(STORAGE_KEY_TOKEN);
-  return token ? { Authorization: `Bearer ${token}` } : {};
+// The server decides whether a demo session exists; no credentials live in the browser.
+let demoLogin: Promise<string> | null = null;
+function startDemoSession(): Promise<string> {
+  if (!demoLogin) {
+    demoLogin = (async () => {
+      const res = await fetch(`${API_BASE}/api/v1/auth/demo-login`, { method: "POST" });
+      if (!res.ok) throw new Error(await extractApiError(res, "The demo workspace is not available"));
+      const data = await res.json();
+      localStorage.setItem(STORAGE_KEY_TOKEN, data.access_token);
+      return data.access_token as string;
+    })().finally(() => {
+      demoLogin = null;
+    });
+  }
+  return demoLogin;
+}
+
+async function currentToken(): Promise<string | null> {
+  const token = storedToken();
+  if (!token) return null;
+  return isExpired(token) ? startDemoSession().catch(() => null) : token;
 }
 
 export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  const token = await ensureValidToken();
-  const headers = new Headers(options.headers || {});
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
+  const token = await currentToken();
+  if (!token) {
+    endSession();
+    throw new Error("No active session");
   }
-  let res = await fetch(url, { ...options, headers });
+  const send = (t: string) => {
+    const headers = new Headers(options.headers || {});
+    headers.set("Authorization", `Bearer ${t}`);
+    return fetch(url, { ...options, headers });
+  };
+  let res = await send(token);
   if (res.status === 401) {
-    // Attempt one automatic recovery re-login
-    try {
-      const refreshed = await api.auth.login("admin@alhilal-demo.ae", "AdminSecurePass2026!");
-      if (refreshed?.access_token) {
-        headers.set("Authorization", `Bearer ${refreshed.access_token}`);
-        res = await fetch(url, { ...options, headers });
-      }
-    } catch {}
-    if (res.status === 401 && typeof window !== "undefined") {
-      localStorage.removeItem(STORAGE_KEY_TOKEN);
-      window.dispatchEvent(new CustomEvent("sanad:unauthorized"));
-    }
+    // e.g. the backend restarted: renew the demo session once
+    const renewed = await startDemoSession().catch(() => null);
+    if (renewed) res = await send(renewed);
+    if (res.status === 401) endSession();
   }
+  return res;
+}
+
+async function requireOk(res: Response, fallback: string): Promise<Response> {
+  if (!res.ok) throw new Error(await extractApiError(res, fallback));
   return res;
 }
 
@@ -174,6 +171,11 @@ function getFieldSection(name: string): "identity" | "company" | "dates" | "fina
   return "general";
 }
 
+// The API sends UTC; SQLite drops the offset, and a bare timestamp would be read as local time
+function asUtc(value: string): string {
+  return value && !/(Z|[+-]\d{2}:?\d{2})$/.test(value) ? `${value}Z` : value;
+}
+
 // Convert Backend Document JSON to frontend DocumentItem
 export function mapBackendDocumentToItem(doc: any): DocumentItem {
   // Use document_type_code from API; default unclassified docs cleanly to "unknown"
@@ -208,10 +210,10 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
   const fields: ExtractedField[] = (doc.extracted_fields || []).map((f: any) => {
     let bbox = undefined;
     if (f.bounding_box) {
-      const bx = f.bounding_box.x <= 1.0 ? f.bounding_box.x * 100 : f.bounding_box.x;
-      const by = f.bounding_box.y <= 1.0 ? f.bounding_box.y * 100 : f.bounding_box.y;
-      const bw = f.bounding_box.width <= 1.0 ? f.bounding_box.width * 100 : f.bounding_box.width;
-      const bh = f.bounding_box.height <= 1.0 ? f.bounding_box.height * 100 : f.bounding_box.height;
+      const bx = f.bounding_box.x * 100;
+      const by = f.bounding_box.y * 100;
+      const bw = f.bounding_box.width * 100;
+      const bh = f.bounding_box.height * 100;
       bbox = { x: bx, y: by, width: bw, height: bh, page: f.page_number || 1 };
     }
 
@@ -235,7 +237,7 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
     .filter((v: any) => !v.passed)
     .map((v: any) => ({
       id: v.id,
-      fieldKey: v.rule_name,
+      ruleName: v.rule_name,
       severity: v.severity as "error" | "warning",
       messageEn: v.message,
       messageAr: v.message,
@@ -250,8 +252,6 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
     message: v.message || "",
   }));
 
-  const previewUrl = `${API_BASE}/api/v1/documents/${doc.id}/file`;
-
   return {
     id: doc.id,
     referenceNumber: `DOC-${doc.id.substring(0, 8).toUpperCase()}`,
@@ -261,22 +261,27 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
     documentTypeNameAr: typeNameAr,
     status: (doc.status as DocumentStatus) || "processing",
     overallConfidence: doc.confidence_score !== null && doc.confidence_score !== undefined ? doc.confidence_score : 0.0,
-    uploadedAt: doc.created_at,
-    processedAt: doc.updated_at,
+    uploadedAt: asUtc(doc.created_at),
+    processedAt: asUtc(doc.updated_at),
     fileSizeKB: Math.round((doc.file_size || 0) / 1024),
     pageCount: doc.page_count || doc.pages?.length || 1,
     extractedLanguage: (doc.language_detected as any) || "mixed",
-    previewUrl,
     validationErrors,
     validationResults,
     fields,
   };
 }
 
+export const RULE_LABELS: Record<string, { en: string; ar: string }> = {
+  not_expired: { en: "Not expired", ar: "سارية الصلاحية" },
+  valid_eid_format: { en: "Valid Emirates ID number", ar: "رقم هوية إماراتية صحيح" },
+  valid_trn_format: { en: "Valid 15-digit TRN", ar: "رقم تسجيل ضريبي صحيح" },
+};
+
 // Schema field & rule mappers (snake_case backend <-> camelCase UI)
 function mapBackendSchemaToUi(d: any): DocumentTypeSchema {
   const rawFields = d.schema_definition?.fields || [];
-  const rawRules = d.schema_definition?.rules || d.schema_definition?.validation_rules || d.validation_rules || [];
+  const rawRules = d.schema_definition?.rules || [];
   return {
     id: d.id,
     code: d.code,
@@ -295,15 +300,18 @@ function mapBackendSchemaToUi(d: any): DocumentTypeSchema {
       validationRegex: f.validation_regex || f.validationRegex || f.regexPattern,
       section: (f.section || getFieldSection(f.key || "")) as any,
     })),
-    rules: rawRules.map((r: any, idx: number) => ({
-      id: r.id || `${d.code}-rule-${idx}`,
-      nameEn: r.name_en || r.nameEn || r.rule_name || r.rule_type || "Validation Rule",
-      nameAr: r.name_ar || r.nameAr || r.rule_name || "قاعدة تحقق",
-      ruleType: (r.rule_type || r.ruleType || "format_match") as any,
-      targetField: r.target_field || r.targetField || "",
-      severity: (r.severity || "error") as any,
-      enabled: r.enabled !== undefined ? Boolean(r.enabled) : true,
-    })),
+    rules: rawRules.map((r: any, idx: number) => {
+      const rule = r.rule || r.rule_type || "";
+      const label = RULE_LABELS[rule];
+      return {
+        id: `${d.code}-rule-${idx}`,
+        nameEn: r.name_en || label?.en || rule,
+        nameAr: r.name_ar || label?.ar || rule,
+        ruleType: rule as ValidationRuleDefinition["ruleType"],
+        targetField: r.field || r.target_field || "",
+        enabled: r.enabled !== false,
+      };
+    }),
     isStandard: ["emirates_id", "uae_trade_license", "commercial_invoice"].includes(d.code),
   };
 }
@@ -321,13 +329,11 @@ function mapUiSchemaToBackendDef(schema: DocumentTypeSchema) {
       validation_regex: f.validationRegex || null,
     })),
     rules: (schema.rules || []).map((r) => ({
-      id: r.id,
+      rule: r.ruleType,
+      field: r.targetField,
+      enabled: r.enabled,
       name_en: r.nameEn,
       name_ar: r.nameAr,
-      rule_type: r.ruleType,
-      target_field: r.targetField,
-      severity: r.severity,
-      enabled: Boolean(r.enabled),
     })),
   };
 }
@@ -343,6 +349,14 @@ async function extractApiError(res: Response, fallback: string): Promise<string>
   } catch {}
   return fallback;
 }
+
+const ROLE_LABELS: Record<string, string> = {
+  admin: "Admin",
+  reviewer: "Reviewer",
+  viewer: "Viewer",
+  api_client: "API Client",
+  system: "System",
+};
 
 // Convert Backend Audit Log JSON to frontend AuditLogEntry
 export function mapBackendAuditToEntry(log: any): AuditLogEntry {
@@ -376,14 +390,14 @@ export function mapBackendAuditToEntry(log: any): AuditLogEntry {
 
   return {
     id: log.id,
-    timestamp: log.created_at,
+    timestamp: asUtc(log.created_at),
     actorName: log.actor_email ? log.actor_email.split("@")[0] : "System",
     actorEmail: log.actor_email || "system@pipeline.local",
-    actorRole: (log.actor_role === "admin" ? "Admin" : log.actor_role === "reviewer" ? "Reviewer" : "Viewer") as any,
+    actorRole: ROLE_LABELS[log.actor_role] || log.actor_role,
     action,
-    documentId: log.entity_id,
+    documentId: log.details?.document_id || log.entity_id,
     documentRef: log.entity_id ? `DOC-${log.entity_id.substring(0, 8).toUpperCase()}` : undefined,
-    ipAddress: log.ip_address || "127.0.0.1",
+    ipAddress: log.ip_address || undefined,
     detailsEn: log.details?.reason || `${log.action} on ${log.entity_type} ${log.entity_id || ""}`,
     detailsAr: `${log.action} على ${log.entity_type}`,
     diff,
@@ -392,28 +406,30 @@ export function mapBackendAuditToEntry(log: any): AuditLogEntry {
 
 export interface ApiAdapter {
   auth: {
-    login: (email: string, password: string) => Promise<{ access_token: string; user: any }>;
+    startDemo: () => Promise<void>;
     getMe: () => Promise<any>;
     getStreamToken: () => Promise<string>;
     logout: () => void;
     getToken: () => string | null;
   };
   documents: {
-    list: (params?: { status?: string; limit?: number; offset?: number }) => Promise<DocumentItem[]>;
+    list: () => Promise<DocumentItem[]>;
     get: (id: string) => Promise<DocumentItem>;
-    getFileBlobUrl: (id: string, page?: number) => Promise<string>;
+    stats: () => Promise<DocumentStats>;
+    getPreviewBlobUrl: (id: string, page?: number) => Promise<string>;
     getRawFileBlobUrl: (id: string) => Promise<string>;
     upload: (file: File, docType?: string, onProgress?: (p: number) => void) => Promise<DocumentItem>;
     correctField: (id: string, fieldName: string, correctedValue: string, reason?: string) => Promise<ExtractedField>;
     approve: (id: string, force?: boolean, reason?: string) => Promise<{ status: string; webhook?: any }>;
     reject: (id: string, reason?: string) => Promise<{ status: string }>;
+    reprocess: (id: string, docType?: string) => Promise<void>;
     delete: (id: string) => Promise<void>;
-    export: (id: string, format: "json" | "csv", maskPii: boolean) => Promise<any>;
+    export: (id: string, format: "json" | "csv", maskPii?: boolean) => Promise<Blob>;
     subscribeDocumentEvents: (id: string, onEvent: (evt: PipelineStageEvent) => void) => () => void;
     subscribeTenantEvents: (onEvent: (evt: PipelineStageEvent) => void) => () => void;
   };
   audit: {
-    list: (params?: { action?: string; limit?: number }) => Promise<AuditLogEntry[]>;
+    list: (maxEntries?: number) => Promise<AuditLogEntry[]>;
   };
   schemas: {
     list: () => Promise<DocumentTypeSchema[]>;
@@ -438,13 +454,15 @@ export interface ApiAdapter {
     runRetentionSweep: () => Promise<any>;
   };
   rag: {
-    query: (query: string, documentId?: string, topK?: number) => Promise<RAGResponse>;
+    query: (query: string, options?: { documentId?: string; history?: string[] }) => Promise<RAGResponse>;
   };
 }
 
 export interface RAGCitationItem {
   chunk_id: string;
   document_id?: string;
+  document_name?: string;
+  score?: number;
   page: number;
   bounding_box?: { x: number; y: number; width: number; height: number; page?: number };
   snippet: string;
@@ -458,6 +476,61 @@ export interface RAGResponse {
   confidence: number;
   citations: RAGCitationItem[];
   prompt_guard_flagged: boolean;
+  generator?: string | null;
+  ai_offline: boolean;
+}
+
+export interface DocumentStats {
+  total: number;
+  by_status: Record<string, number>;
+  by_type: Record<string, number>;
+  auto_approved: number;
+  processed: number;
+  straight_through_rate: number | null;
+  p95_processing_ms: number | null;
+}
+
+// Server-sent events with a fresh single-use token for every (re)connection
+function openEventStream(path: string, onEvent: (evt: PipelineStageEvent) => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  let closed = false;
+  let source: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let delay = 1000;
+
+  const retry = () => {
+    source?.close();
+    source = null;
+    if (closed) return;
+    timer = setTimeout(connect, delay);
+    delay = Math.min(delay * 2, 30000);
+  };
+  const connect = async () => {
+    try {
+      const token = await api.auth.getStreamToken();
+      if (closed) return;
+      source = new EventSource(`${API_BASE}${path}?token=${encodeURIComponent(token)}`);
+      source.onopen = () => {
+        delay = 1000;
+      };
+      source.onmessage = (e) => {
+        try {
+          const parsed = JSON.parse(e.data);
+          if (parsed.type !== "heartbeat") onEvent(parsed);
+        } catch {}
+      };
+      source.onerror = retry;
+    } catch {
+      retry();
+    }
+  };
+  connect();
+
+  return () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+    source?.close();
+  };
 }
 
 // -------------------------------------------------------------
@@ -465,21 +538,8 @@ export interface RAGResponse {
 // -------------------------------------------------------------
 export const api: ApiAdapter = {
   auth: {
-    async login(email, password) {
-      const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Login failed" }));
-        throw new Error(err.detail || "Authentication failed");
-      }
-      const data = await res.json();
-      if (typeof window !== "undefined") {
-        localStorage.setItem(STORAGE_KEY_TOKEN, data.access_token);
-      }
-      return { access_token: data.access_token, user: data };
+    async startDemo() {
+      await startDemoSession();
     },
     async getMe() {
       const res = await authFetch(`${API_BASE}/api/v1/auth/me`);
@@ -497,28 +557,32 @@ export const api: ApiAdapter = {
       return data.stream_token;
     },
     logout() {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem(STORAGE_KEY_TOKEN);
-        window.dispatchEvent(new CustomEvent("sanad:unauthorized"));
-      }
+      endSession();
     },
     getToken() {
-      if (typeof window === "undefined") return null;
-      return localStorage.getItem(STORAGE_KEY_TOKEN);
+      return storedToken();
     },
   },
 
   documents: {
-    async list(params) {
-      const q = new URLSearchParams();
-      if (params?.status) q.append("status", params.status);
-      if (params?.limit) q.append("limit", params.limit.toString());
-      if (params?.offset) q.append("offset", params.offset.toString());
+    async list() {
+      // All pages, newest first (bounded so a huge tenant cannot freeze the browser)
+      const all: any[] = [];
+      for (let offset = 0; offset < 2000; offset += 100) {
+        const res = await requireOk(
+          await authFetch(`${API_BASE}/api/v1/documents?limit=100&offset=${offset}`),
+          "Failed to fetch documents"
+        );
+        const data = await res.json();
+        all.push(...(data.documents || []));
+        if (all.length >= data.total || !data.documents?.length) break;
+      }
+      return all.map(mapBackendDocumentToItem);
+    },
 
-      const res = await authFetch(`${API_BASE}/api/v1/documents/?${q.toString()}`);
-      if (!res.ok) throw new Error("Failed to fetch documents");
-      const data = await res.json();
-      return (data.documents || []).map(mapBackendDocumentToItem);
+    async stats() {
+      const res = await requireOk(await authFetch(`${API_BASE}/api/v1/documents/stats`), "Failed to load statistics");
+      return await res.json();
     },
 
     async get(id) {
@@ -528,28 +592,27 @@ export const api: ApiAdapter = {
       return mapBackendDocumentToItem(data);
     },
 
-    async getFileBlobUrl(id: string, page = 1): Promise<string> {
-      let res = await authFetch(`${API_BASE}/api/v1/documents/${id}/preview?page=${page}`);
-      if (!res.ok) {
-        res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
-      }
-      if (!res.ok) throw new Error(`Failed to load preview for document ${id}`);
-      const blob = await res.blob();
-      return URL.createObjectURL(blob);
+    async getPreviewBlobUrl(id: string, page = 1): Promise<string> {
+      const res = await requireOk(
+        await authFetch(`${API_BASE}/api/v1/documents/${id}/preview?page=${page}`),
+        "Preview unavailable for this document"
+      );
+      return URL.createObjectURL(await res.blob());
     },
 
     async getRawFileBlobUrl(id: string): Promise<string> {
-      const res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
-      if (!res.ok) throw new Error(`Failed to download original file for document ${id}`);
-      const blob = await res.blob();
-      return URL.createObjectURL(blob);
+      const res = await requireOk(
+        await authFetch(`${API_BASE}/api/v1/documents/${id}/file`),
+        "Failed to download the original file"
+      );
+      return URL.createObjectURL(await res.blob());
     },
 
     // Real upload progress via XMLHttpRequest; auto-detects type unless user picks one
     async upload(file: File, docType?: string, onProgress?: (p: number) => void): Promise<DocumentItem> {
-      const token = await ensureValidToken();
+      const token = await currentToken();
 
-      const performUpload = (authToken: string | null): Promise<DocumentItem> => {
+      const performUpload = (authToken: string | null, allowRetry = true): Promise<DocumentItem> => {
         return new Promise((resolve, reject) => {
           const formData = new FormData();
           formData.append("file", file);
@@ -577,26 +640,19 @@ export const api: ApiAdapter = {
           xhr.onload = async () => {
             if (xhr.status >= 200 && xhr.status < 300) {
               try {
-                const data = JSON.parse(xhr.responseText);
-                resolve(mapBackendDocumentToItem(data));
+                resolve(mapBackendDocumentToItem(JSON.parse(xhr.responseText)));
               } catch (err) {
                 reject(err);
               }
-            } else if (xhr.status === 401) {
-              // Attempt auto-login session renewal and retry once
-              try {
-                const refreshed = await api.auth.login("admin@alhilal-demo.ae", "AdminSecurePass2026!");
-                if (refreshed?.access_token) {
-                  const retryDoc = await performUpload(refreshed.access_token);
-                  return resolve(retryDoc);
-                }
-              } catch {}
-              api.auth.logout();
-              reject(new Error("Unauthorized: Session expired, please sign in."));
+            } else if (xhr.status === 401 && allowRetry) {
+              const renewed = await startDemoSession().catch(() => null);
+              if (renewed) return performUpload(renewed, false).then(resolve, reject);
+              endSession();
+              reject(new Error("Your session ended. Please re-enter the demo."));
             } else {
               try {
-                const err = JSON.parse(xhr.responseText);
-                reject(new Error(err.detail || "Document upload failed"));
+                const detail = JSON.parse(xhr.responseText).detail;
+                reject(new Error(typeof detail === "string" ? detail : "Document upload failed"));
               } catch {
                 reject(new Error(`Upload failed with status ${xhr.status}`));
               }
@@ -604,8 +660,7 @@ export const api: ApiAdapter = {
           };
 
           xhr.onerror = () => {
-            const targetUrl = `${API_BASE}/api/v1/documents/upload`;
-            reject(new Error(`Network error connecting to processing server at ${targetUrl}. Please ensure backend is active.`));
+            reject(new Error("Cannot reach the processing server. Please make sure the backend is running."));
           };
           xhr.ontimeout = () => {
             reject(new Error("Document upload timed out. Please check server responsiveness."));
@@ -625,15 +680,15 @@ export const api: ApiAdapter = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ corrected_value: correctedValue, reason }),
       });
-      if (!res.ok) throw new Error("Failed to correct field");
+      await requireOk(res, "Failed to correct field");
       const f = await res.json();
       return {
         id: f.id,
         key: f.field_name,
         nameEn: formatFieldNameEn(f.field_name),
         nameAr: formatFieldNameAr(f.field_name),
-        value: f.corrected_value,
-        originalValue: f.raw_value || f.value,
+        value: f.value,
+        originalValue: f.raw_value,
         confidence: f.confidence,
         section: getFieldSection(f.field_name),
         page: f.page_number,
@@ -650,16 +705,7 @@ export const api: ApiAdapter = {
       const res = await authFetch(url, {
         method: "POST",
       });
-      if (!res.ok) {
-        let errDetail = "Failed to approve document";
-        try {
-          const errData = await res.json();
-          if (errData.detail) {
-            errDetail = typeof errData.detail === "string" ? errData.detail : (Array.isArray(errData.detail) ? errData.detail.map((d: any) => d.msg || JSON.stringify(d)).join(", ") : JSON.stringify(errData.detail));
-          }
-        } catch {}
-        throw new Error(errDetail);
-      }
+      await requireOk(res, "Failed to approve document");
       return await res.json();
     },
 
@@ -669,7 +715,7 @@ export const api: ApiAdapter = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rejection_reason: reason }),
       });
-      if (!res.ok) throw new Error("Failed to reject document");
+      await requireOk(res, "Failed to reject document");
       return await res.json();
     },
 
@@ -677,81 +723,53 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/documents/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) throw new Error("Failed to delete document");
+      await requireOk(res, "Failed to delete document");
     },
 
-    async export(id, format = "json", maskPii = true) {
-      const res = await authFetch(
-        `${API_BASE}/api/v1/documents/${id}/export?format=${format}&mask_pii=${maskPii}`
-      );
-      if (!res.ok) throw new Error("Failed to export document");
-      if (format === "csv") return await res.text();
-      return await res.json();
+    async reprocess(id, docType) {
+      const res = await authFetch(`${API_BASE}/api/v1/documents/${id}/reprocess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(docType ? { document_type_code: docType } : {}),
+      });
+      await requireOk(res, "Failed to reprocess document");
     },
 
-    subscribeDocumentEvents(id: string, onEvent: (evt: PipelineStageEvent) => void): () => void {
-      if (typeof window === "undefined") return () => {};
-      let closed = false;
-      let es: EventSource | null = null;
-
-      api.auth.getStreamToken().then((streamToken) => {
-        if (closed) return;
-        const url = `${API_BASE}/api/v1/documents/${id}/events?token=${encodeURIComponent(streamToken)}`;
-        es = new EventSource(url);
-        es.onmessage = (e) => {
-          try {
-            const parsed = JSON.parse(e.data);
-            onEvent(parsed);
-          } catch {}
-        };
-      }).catch(() => {});
-
-      return () => {
-        closed = true;
-        if (es) es.close();
-      };
+    async export(id, format = "json", maskPii) {
+      const mask = maskPii === undefined ? "" : `&mask_pii=${maskPii}`;
+      const res = await authFetch(`${API_BASE}/api/v1/documents/${id}/export?format=${format}${mask}`);
+      await requireOk(res, "Failed to export document");
+      return await res.blob();
     },
 
-    subscribeTenantEvents(onEvent: (evt: PipelineStageEvent) => void): () => void {
-      if (typeof window === "undefined") return () => {};
-      let closed = false;
-      let es: EventSource | null = null;
+    subscribeDocumentEvents(id, onEvent) {
+      return openEventStream(`/api/v1/documents/${id}/events`, onEvent);
+    },
 
-      api.auth.getStreamToken().then((streamToken) => {
-        if (closed) return;
-        const url = `${API_BASE}/api/v1/documents/events?token=${encodeURIComponent(streamToken)}`;
-        es = new EventSource(url);
-        es.onmessage = (e) => {
-          try {
-            const parsed = JSON.parse(e.data);
-            onEvent(parsed);
-          } catch {}
-        };
-      }).catch(() => {});
-
-      return () => {
-        closed = true;
-        if (es) es.close();
-      };
+    subscribeTenantEvents(onEvent) {
+      return openEventStream("/api/v1/documents/events", onEvent);
     },
   },
 
   audit: {
-    async list(params) {
-      const q = new URLSearchParams();
-      if (params?.action) q.append("action", params.action);
-      if (params?.limit) q.append("limit", params.limit.toString());
-
-      const res = await authFetch(`${API_BASE}/api/v1/audit/?${q.toString()}`);
-      if (!res.ok) return [];
-      const data = await res.json();
-      return data.map(mapBackendAuditToEntry);
+    async list(maxEntries = 200) {
+      const all: any[] = [];
+      while (all.length < maxEntries) {
+        const limit = Math.min(200, maxEntries - all.length);
+        const res = await authFetch(`${API_BASE}/api/v1/audit?limit=${limit}&offset=${all.length}`);
+        if (res.status === 403) return [];
+        await requireOk(res, "Failed to load the audit log");
+        const data = await res.json();
+        all.push(...data);
+        if (data.length < limit) break;
+      }
+      return all.map(mapBackendAuditToEntry);
     },
   },
 
   schemas: {
     async list() {
-      const res = await authFetch(`${API_BASE}/api/v1/document-types/`);
+      const res = await authFetch(`${API_BASE}/api/v1/document-types`);
       if (!res.ok) return [];
       const data = await res.json();
       return data.map(mapBackendSchemaToUi);
@@ -776,7 +794,7 @@ export const api: ApiAdapter = {
         }
         return mapBackendSchemaToUi(await res.json());
       } else {
-        const res = await authFetch(`${API_BASE}/api/v1/document-types/`, {
+        const res = await authFetch(`${API_BASE}/api/v1/document-types`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -804,16 +822,15 @@ export const api: ApiAdapter = {
 
   users: {
     async list(): Promise<SystemUser[]> {
-      const res = await authFetch(`${API_BASE}/api/v1/users/`);
+      const res = await authFetch(`${API_BASE}/api/v1/users`);
       if (!res.ok) return [];
       const data = await res.json();
       return data.map((u: any) => ({
         id: u.id,
-        name: u.email.split("@")[0].replace(/[._-]/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
+        name: u.full_name || u.email.split("@")[0],
         email: u.email,
         role: u.role,
         status: u.is_active ? "active" : "deactivated",
-        lastLogin: u.updated_at ? u.updated_at.split("T")[0] : "Active",
       }));
     },
 
@@ -826,23 +843,12 @@ export const api: ApiAdapter = {
       if (password) {
         payload.password = password;
       }
-      const res = await authFetch(`${API_BASE}/api/v1/users/`, {
+      const res = await authFetch(`${API_BASE}/api/v1/users`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to create user" }));
-        let msg = "Failed to create user";
-        if (Array.isArray(err.detail)) {
-          msg = err.detail.map((d: any) => d.msg || JSON.stringify(d)).join(", ");
-        } else if (typeof err.detail === "string") {
-          msg = err.detail;
-        } else if (err.detail) {
-          msg = JSON.stringify(err.detail);
-        }
-        throw new Error(msg);
-      }
+      await requireOk(res, "Failed to create user");
       const u = await res.json();
       return {
         id: u.id,
@@ -850,7 +856,6 @@ export const api: ApiAdapter = {
         email: u.email,
         role: u.role,
         status: "active",
-        lastLogin: "Just now",
       };
     },
 
@@ -860,18 +865,14 @@ export const api: ApiAdapter = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ role }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to update role" }));
-        throw new Error(err.detail || "Failed to update role");
-      }
+      await requireOk(res, "Failed to update role");
       const u = await res.json();
       return {
         id: u.id,
-        name: u.email.split("@")[0],
+        name: u.full_name || u.email.split("@")[0],
         email: u.email,
         role: u.role,
         status: u.is_active ? "active" : "deactivated",
-        lastLogin: "Active",
       };
     },
 
@@ -879,10 +880,7 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/users/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to delete user" }));
-        throw new Error(err.detail || "Failed to delete user");
-      }
+      await requireOk(res, "Failed to delete user");
     },
   },
 
@@ -897,25 +895,21 @@ export const api: ApiAdapter = {
         prefix: k.prefix,
         role: k.role,
         createdDate: k.created_at ? k.created_at.split("T")[0] : "",
-        expiresInDays: k.expires_at ? Math.max(0, Math.ceil((new Date(k.expires_at).getTime() - Date.now()) / (1000 * 86400))) : 90,
+        expiresInDays: k.expires_at ? Math.max(0, Math.ceil((new Date(asUtc(k.expires_at)).getTime() - Date.now()) / (1000 * 86400))) : null,
         status: k.is_active ? "active" : "revoked",
       }));
     },
 
-    async create(name: string, role = "reviewer", expiresInDays = 90): Promise<{ api_key: string; key: ApiKeyItem }> {
-      const targetRole = role === "admin" ? "reviewer" : role;
+    async create(name: string, role = "api_client", expiresInDays = 90): Promise<{ api_key: string; key: ApiKeyItem }> {
       const res = await authFetch(`${API_BASE}/api/v1/users/api-keys`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, role: targetRole, expires_in_days: expiresInDays }),
+        body: JSON.stringify({ name, role, expires_in_days: expiresInDays }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to create API key" }));
-        throw new Error(err.detail || "Failed to create API key");
-      }
+      await requireOk(res, "Failed to create API key");
       const data = await res.json();
       return {
-        api_key: data.api_key,
+        api_key: data.raw_key,
         key: {
           id: data.id,
           name: data.name,
@@ -932,10 +926,7 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/users/api-keys/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to revoke API key" }));
-        throw new Error(err.detail || "Failed to revoke API key");
-      }
+      await requireOk(res, "Failed to revoke API key");
     },
   },
 
@@ -952,10 +943,7 @@ export const api: ApiAdapter = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to update tenant settings" }));
-        throw new Error(err.detail || "Failed to update tenant settings");
-      }
+      await requireOk(res, "Failed to update tenant settings");
       return await res.json();
     },
 
@@ -965,10 +953,7 @@ export const api: ApiAdapter = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Webhook test failed" }));
-        throw new Error(err.detail || "Webhook test failed");
-      }
+      await requireOk(res, "Webhook test failed");
       return await res.json();
     },
 
@@ -976,22 +961,23 @@ export const api: ApiAdapter = {
       const res = await authFetch(`${API_BASE}/api/v1/documents/retention/sweep`, {
         method: "POST",
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Failed to run retention sweep" }));
-        throw new Error(err.detail || "Failed to run retention sweep");
-      }
+      await requireOk(res, "Failed to run retention sweep");
       return await res.json();
     },
   },
 
   rag: {
-    async query(query: string, documentId?: string, topK: number = 5): Promise<RAGResponse> {
+    async query(query, options = {}): Promise<RAGResponse> {
       const res = await authFetch(`${API_BASE}/api/v1/rag/query`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, document_id: documentId, top_k: topK }),
+        body: JSON.stringify({
+          query,
+          document_id: options.documentId,
+          history: (options.history || []).slice(-6),
+        }),
       });
-      if (!res.ok) throw new Error("RAG query failed");
+      await requireOk(res, "The question could not be answered");
       return await res.json();
     },
   },

@@ -10,7 +10,21 @@ import sys
 import io
 import json
 import random
+import re
+import arabic_reshaper
+from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+ARABIC_RUN = re.compile(r"[\u0600-\u06FF]+(?:[ .]+[\u0600-\u06FF]+)*")
+
+def shape(text: str, base_dir: str = "L") -> str:
+    """Joins Arabic letters and puts them in visual order, as on a real document."""
+    if base_dir == "R":
+        return get_display(arabic_reshaper.reshape(text), base_dir="R")
+    # Left-to-right lines: only the Arabic runs are reordered, numbers stay in place
+    return ARABIC_RUN.sub(lambda m: get_display(arabic_reshaper.reshape(m.group(0)), base_dir="R"), text)
+
+BASIC = ImageFont.Layout.BASIC  # text is already shaped
 
 backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend"))
 if backend_dir not in sys.path:
@@ -192,7 +206,7 @@ def load_font(font_name: str, size: int) -> ImageFont.ImageFont:
     ]
     for p in font_paths:
         try:
-            return ImageFont.truetype(p, size)
+            return ImageFont.truetype(p, size, layout_engine=BASIC)
         except Exception:
             continue
     return ImageFont.load_default()
@@ -322,18 +336,18 @@ def generate_emirates_id_sample(index: int):
     font_header = load_font("arialbd.ttf", 22)
     font_body = load_font("arial.ttf", 20)
     font_bold = load_font("arialbd.ttf", 24)
-    font_id = load_font("cour.ttf", 28)
+    font_id = load_font("cour.ttf", 22)
 
     draw.text((220, 25), "UNITED ARAB EMIRATES FEDERAL AUTHORITY FOR IDENTITY", fill=(20, 40, 60), font=font_header)
-    draw.text((220, 58), "بطاقة الهوية الإماراتية Identity Card", fill=(0, 100, 60), font=font_header)
+    draw.text((220, 58), shape("بطاقة الهوية الإماراتية Identity Card"), fill=(0, 100, 60), font=font_header)
 
-    draw.text((280, 130), f"Identity Number / رقم الهوية: {id_number}", fill=(180, 20, 30), font=font_id)
-    draw.text((280, 190), f"الاسم: {name_ar}", fill=(15, 25, 35), font=font_bold)
+    draw.text((280, 130), shape(f"Identity Number / رقم الهوية: {id_number}"), fill=(180, 20, 30), font=font_id)
+    draw.text((280, 190), shape(f"الاسم: {name_ar}", "R"), fill=(15, 25, 35), font=font_bold)
     draw.text((280, 235), f"Name: {name_en}", fill=(30, 45, 60), font=font_bold)
-    draw.text((280, 300), f"Nationality / الجنسية: {nationality}", fill=(40, 50, 60), font=font_body)
-    draw.text((280, 360), f"Date of Birth / تاريخ الميلاد: {dob_str}", fill=(40, 50, 60), font=font_body)
-    draw.text((280, 420), f"Expiry Date / تاريخ الانتهاء: {expiry_str}", fill=(0, 100, 60), font=font_body)
-    draw.text((280, 480), f"Sex / الجنس: {sex}", fill=(40, 50, 60), font=font_body)
+    draw.text((280, 300), shape(f"Nationality / الجنسية: {nationality}"), fill=(40, 50, 60), font=font_body)
+    draw.text((280, 360), shape(f"Date of Birth / تاريخ الميلاد: {dob_str}"), fill=(40, 50, 60), font=font_body)
+    draw.text((280, 420), shape(f"Expiry Date / تاريخ الانتهاء: {expiry_str}"), fill=(0, 100, 60), font=font_body)
+    draw.text((280, 480), shape(f"Sex / الجنس: {sex}"), fill=(40, 50, 60), font=font_body)
 
     draw.rectangle([10, 575, width - 10, 620], fill=(225, 235, 240))
     draw.text((30, 590), "CARD CHIP SECURE • COMPLIANT WITH UAE PDPL NO. 45/2021 • SOVEREIGN PIPELINE", fill=(100, 120, 140))
@@ -383,8 +397,8 @@ def generate_trade_license_sample(index: int):
     font_label = load_font("arialbd.ttf", 20)
     font_val = load_font("arial.ttf", 20)
 
-    draw.text((260, 45), "UNITED ARAB EMIRATES • دولة الإمارات العربية المتحدة", fill=(120, 90, 40), font=font_sub)
-    draw.text((240, 80), "COMMERCIAL LICENSE • رخصة تجارية", fill=(10, 80, 40), font=font_title)
+    draw.text((260, 45), shape("UNITED ARAB EMIRATES • دولة الإمارات العربية المتحدة"), fill=(120, 90, 40), font=font_sub)
+    draw.text((240, 80), shape("COMMERCIAL LICENSE • رخصة تجارية"), fill=(10, 80, 40), font=font_title)
 
     draw.line([30, 135, width - 30, 135], fill=(180, 150, 90), width=3)
 
@@ -398,8 +412,8 @@ def generate_trade_license_sample(index: int):
     ]
 
     for lbl, val, y_pos in fields:
-        draw.text((60, y_pos), lbl, fill=(50, 50, 60), font=font_label)
-        draw.text((440, y_pos), val, fill=(10, 30, 70), font=font_val)
+        draw.text((60, y_pos), shape(lbl), fill=(50, 50, 60), font=font_label)
+        draw.text((440, y_pos), shape(val, "R" if val == comp_ar else "L"), fill=(10, 30, 70), font=font_val)
         draw.line([60, y_pos + 38, width - 60, y_pos + 38], fill=(230, 230, 230), width=1)
 
     # Security footer
@@ -449,7 +463,7 @@ def generate_commercial_invoice_sample(index: int):
 
     # Top banner
     draw.rectangle([30, 30, width - 30, 110], fill=(25, 45, 80))
-    draw.text((60, 50), "TAX INVOICE / فاتورة ضريبية", fill=(255, 255, 255), font=font_inv)
+    draw.text((60, 50), shape("TAX INVOICE / فاتورة ضريبية"), fill=(255, 255, 255), font=font_inv)
 
     draw.text((60, 130), supp, fill=(20, 30, 50), font=font_supp)
     draw.line([30, 175, width - 30, 175], fill=(200, 210, 220), width=2)
@@ -464,7 +478,7 @@ def generate_commercial_invoice_sample(index: int):
     ]
 
     for lbl, val, y_pos in fields:
-        draw.text((60, y_pos), lbl, fill=(70, 80, 90), font=font_lbl)
+        draw.text((60, y_pos), shape(lbl), fill=(70, 80, 90), font=font_lbl)
         draw.text((450, y_pos), val, fill=(15, 25, 40), font=font_val)
         draw.line([60, y_pos + 38, width - 60, y_pos + 38], fill=(240, 240, 240), width=1)
 

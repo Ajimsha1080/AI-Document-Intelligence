@@ -1,9 +1,19 @@
 import re
 from typing import List, Dict, Any, Optional
 from datetime import datetime, date
+from app.schemas.document_type import normalize_rule
 from app.services.model_engine.base import ExtractedFieldData
 from app.pipeline.emirates_id_parser import validate_emirates_id_number, parse_date_string, normalize_arabic_digits
 from app.core.security import mask_pii_value
+
+BASELINE_RULES = {
+    "emirates_id": [
+        {"rule": "valid_eid_format", "field": "id_number"},
+        {"rule": "not_expired", "field": "expiry_date"},
+    ],
+    "uae_trade_license": [{"rule": "not_expired", "field": "expiry_date"}],
+    "commercial_invoice": [{"rule": "valid_trn_format", "field": "trn"}],
+}
 
 def run_validation_rules(
     document_type_code: str,
@@ -25,7 +35,9 @@ def run_validation_rules(
     schema_rules = []
     if schema_definition:
         schema_fields = schema_definition.get("fields", [])
-        schema_rules = schema_definition.get("rules", []) or []
+        # Rules saved by older UIs used other key names
+        schema_rules = [normalize_rule(x) for x in (schema_definition.get("rules") or [])]
+        schema_rules = [x for x in schema_rules if x["enabled"]]
 
     # Default fallback for emirates_id if schema_definition is empty
     if not schema_fields and document_type_code == "emirates_id":
@@ -87,7 +99,7 @@ def run_validation_rules(
                     "field_name": f_key,
                     "passed": False,
                     "severity": "error",
-                    "message": f"Date value '{f.value}' for '{f_key}' could not be parsed into a valid date format."
+                    "message": f"The value of '{f_key}' could not be parsed into a valid date."
                 })
             else:
                 results.append({
@@ -95,19 +107,23 @@ def run_validation_rules(
                     "field_name": f_key,
                     "passed": True,
                     "severity": "info",
-                    "message": f"Date format verified ({parsed_dt})."
+                    "message": "Date format verified."
                 })
 
         # 2c. Validation Regex
         if f and f.value and val_regex:
             cleaned_val = normalize_arabic_digits(f.value).strip()
-            if not re.search(val_regex, cleaned_val):
+            try:
+                regex_ok = re.search(val_regex, cleaned_val) is not None
+            except re.error:
+                regex_ok = False
+            if not regex_ok:
                 results.append({
                     "rule_name": f"REGEX_{f_key.upper()}",
                     "field_name": f_key,
                     "passed": False,
                     "severity": "error",
-                    "message": f"Field '{f_key}' value '{f.value}' does not match required regex pattern '{val_regex}'."
+                    "message": f"Field '{f_key}' does not match the required format."
                 })
             else:
                 results.append({
@@ -141,12 +157,12 @@ def run_validation_rules(
     # Gather all rules to execute
     rules_to_run = list(schema_rules)
 
-    # If emirates_id, ensure valid_eid_format and not_expired are present
+    # Baseline rules of the standard types always run, whatever the stored schema says
+    for base in BASELINE_RULES.get(document_type_code, []):
+        if base not in [{"rule": r.get("rule"), "field": r.get("field")} for r in rules_to_run]:
+            rules_to_run.append(dict(base))
+
     if document_type_code == "emirates_id":
-        if not any(r.get("rule") == "valid_eid_format" for r in rules_to_run):
-            rules_to_run.append({"rule": "valid_eid_format", "field": "id_number"})
-        if not any(r.get("rule") == "not_expired" for r in rules_to_run):
-            rules_to_run.append({"rule": "not_expired", "field": "expiry_date"})
         # Date of birth plausibility
         dob_f = field_map.get("date_of_birth")
         if dob_f and dob_f.value:
@@ -160,7 +176,7 @@ def run_validation_rules(
                             "field_name": "date_of_birth",
                             "passed": False,
                             "severity": "error",
-                            "message": f"Date of birth {parsed_dob} cannot be in the future."
+                            "message": "Date of birth cannot be in the future."
                         })
                     else:
                         results.append({
@@ -172,11 +188,6 @@ def run_validation_rules(
                         })
                 except Exception:
                     pass
-
-    # If commercial_invoice, ensure valid_trn_format is present
-    if document_type_code == "commercial_invoice":
-        if not any(r.get("rule") == "valid_trn_format" for r in rules_to_run):
-            rules_to_run.append({"rule": "valid_trn_format", "field": "trn"})
 
     for rule_spec in rules_to_run:
         rule_type = rule_spec.get("rule")
@@ -201,7 +212,7 @@ def run_validation_rules(
                         "field_name": target_field,
                         "passed": False,
                         "severity": "error",
-                        "message": f"Expiry date '{f_entry.value}' could not be parsed into a valid date."
+                        "message": "Expiry date could not be parsed into a valid date."
                     })
                 else:
                     try:
@@ -243,7 +254,7 @@ def run_validation_rules(
                     "message": "Emirates ID number is missing or not detected."
                 })
             else:
-                valid, formatted_id, expected_check = validate_emirates_id_number(f_entry.value)
+                valid, formatted_id, _ = validate_emirates_id_number(f_entry.value)
                 masked_id = mask_pii_value("emirates_id", str(f_entry.value))
                 if not valid:
                     results.append({
@@ -252,8 +263,7 @@ def run_validation_rules(
                         "passed": False,
                         "severity": "error",
                         "message": (
-                            f"Emirates ID '{masked_id}' failed check-digit validation. "
-                            f"Expected check digit: {expected_check}."
+                            f"Emirates ID '{masked_id}' failed format or check-digit validation."
                         )
                     })
                 else:

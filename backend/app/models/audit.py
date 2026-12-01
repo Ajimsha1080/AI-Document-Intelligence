@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, JSON, DateTime, Index
+from sqlalchemy import Column, String, JSON, DateTime, Index, event
 from app.core.database import Base
 from app.models.base import TenantAwareMixin, generate_uuid, utc_now
 
@@ -28,3 +28,9 @@ class AuditLog(Base, TenantAwareMixin):
         Index("idx_audit_tenant_action", "tenant_id", "action"),
         Index("idx_audit_tenant_created", "tenant_id", "created_at"),
     )
+
+
+@event.listens_for(AuditLog, "before_update")
+@event.listens_for(AuditLog, "before_delete")
+def _block_audit_mutation(mapper, connection, target):
+    raise RuntimeError("Audit log entries are append-only")

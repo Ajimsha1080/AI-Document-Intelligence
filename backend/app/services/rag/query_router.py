@@ -1,168 +1,258 @@
+"""
+Answers questions about one extracted field ("What is Salem's Emirates ID number?").
+
+The person, company or reference in the question decides which document is used. If nothing in the
+question matches a document the router steps aside, and if several documents match it says so
+instead of guessing.
+"""
 import re
-from typing import Optional, Dict, Any, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
 
-from app.models.document import ExtractedField, Document
+from app.core.security import mask_pii_value
+from app.models.document import Document, ExtractedField
+from app.models.document_type import DocumentType
 from app.services.rag.arabic_normalizer import normalize_arabic_text
+from app.services.rag.providers import RAG_STOPWORDS
 
-FIELD_INTENT_PATTERNS = [
-    # Emirates ID number
-    (re.compile(r"(emirates\s*id|id\s*number|identity\s*number|رقم\s*الهوية|رقم\s*البطاقة)", re.I), "id_number"),
-    # Trade License Number
-    (re.compile(r"(trade\s*license\s*(number|no)|license\s*number|رقم\s*الرخصة)", re.I), "license_number"),
-    # Specific names BEFORE generic name
-    (re.compile(r"(company\s*name|trade\s*name|entity\s*name|اسم\s*الشركة|الاسم\s*التجاري)", re.I), "company_name"),
-    (re.compile(r"(vendor\s*name|supplier\s*name|اسم\s*المورد)", re.I), "vendor_name"),
-    (re.compile(r"(customer\s*name|client\s*name|buyer\s*name|اسم\s*العميل|اسم\s*المشتري)", re.I), "customer_name"),
-    # Generic Name (holder / full / person name)
-    (re.compile(r"(holder\s*name|full\s*name|\bname\b|الاسم|اسم\s*صاحب\s*الهوية|صاحب\s*الهوية)", re.I), "name"),
-    # Expiry Date
-    (re.compile(r"(expiry\s*date|expiration|valid\s*until|تاريخ\s*الانتهاء|الصلاحية|تاريخ\s*صلاحية)", re.I), "expiry_date"),
-    # Date of Birth
-    (re.compile(r"(birth\s*date|date\s*of\s*birth|dob|تاريخ\s*الميلاد|ولادة)", re.I), "date_of_birth"),
-    # TRN / Tax Registration
-    (re.compile(r"(trn|tax\s*registration|رقم\s*التسجيل\s*الضريبي)", re.I), "trn"),
-    # Invoice Number
-    (re.compile(r"(invoice\s*(number|no)|رقم\s*الفاتورة)", re.I), "invoice_number"),
-    # Total Amount
-    (re.compile(r"(total\s*amount|invoice\s*amount|grand\s*total|المبلغ\s*الإجمالي|إجمالي\s*الفاتورة)", re.I), "total_amount"),
+# Most specific attribute first: "When does the Emirates ID expire?" is about expiry, not the number.
+# Patterns run on normalized text (ه for ة, ا for أ/إ).
+INTENTS: List[Tuple[str, str, List[str]]] = [
+    ("expiry_date", r"\bexpir\w*|valid (?:until|till)|\bvalidity\b|تاريخ الانتهاء|ينتهي|تنتهي|انتهاء|صلاحيه", ["expiry_date"]),
+    ("date_of_birth", r"\bbirth\s*date\b|\bdate of birth\b|\bdob\b|\bborn\b|تاريخ الميلاد|ولد|مواليد", ["date_of_birth"]),
+    ("nationality", r"\bnationality\b|\bcitizen(?:ship)?\b|الجنسيه|جنسيه", ["nationality_en", "nationality_ar"]),
+    ("invoice_date", r"\binvoice date\b|\bdate of (?:the )?invoice\b|تاريخ الفاتوره", ["invoice_date"]),
+    ("issue_date", r"\bissue date\b|\bdate of issue\b|تاريخ الاصدار", ["issue_date"]),
+    ("vat_amount", r"\bvat\b|\btax amount\b|ضريبه القيمه المضافه", ["vat_amount"]),
+    ("total_amount", r"\btotal\b|\binvoice amount\b|\bamount due\b|المبلغ الاجمالي|اجمالي", ["total_amount"]),
+    ("trn", r"\btrn\b|\btax registration\b|رقم التسجيل الضريبي", ["trn"]),
+    ("issuing_authority", r"\bissuing authority\b|\bwho issued\b|\bissued by\b|سلطه الترخيص|جهه الاصدار", ["issuing_authority"]),
+    ("license_number", r"\blicen[sc]e (?:number|no)\b|رقم الرخصه", ["license_number"]),
+    ("invoice_number", r"\binvoice (?:number|no)\b|رقم الفاتوره", ["invoice_number"]),
+    ("supplier_name", r"\b(?:vendor|supplier)(?: name)?\b|اسم المورد", ["supplier_name", "vendor_name"]),
+    ("customer_name", r"\b(?:customer|client|buyer) name\b|اسم العميل|اسم المشتري", ["customer_name"]),
+    ("company_name", r"\b(?:company|trade|business|entity) name\b|اسم الشركه|الاسم التجاري", ["company_name_en", "company_name_ar"]),
+    ("id_number", r"\bemirates id\b|\bid (?:number|no)\b|\bidentity number\b|رقم الهويه|رقم البطاقه", ["id_number"]),
+    ("name", r"\b(?:full|holder|person)(?:'s)? name\b|\bname\b|الاسم|اسم صاحب", ["full_name_en", "full_name_ar", "name_en", "name_ar"]),
+]
+INTENTS_COMPILED = [(name, re.compile(pattern, re.I), fields) for name, pattern, fields in INTENTS]
+
+TYPE_HINTS = [
+    ("emirates_id", re.compile(r"\bemirates id\b|\bidentity card\b|\bid card\b|الهويه", re.I)),
+    ("uae_trade_license", re.compile(r"\blicen[sc]e\b|رخصه", re.I)),
+    ("commercial_invoice", re.compile(r"\binvoice\b|فاتوره", re.I)),
 ]
 
-# Exact field names mapping to eliminate fuzzy ilike match leakage
-INTENT_TO_EXACT_FIELDS = {
-    "id_number": ["id_number"],
-    "company_name": ["company_name_en", "company_name_ar", "company_name"],
-    "vendor_name": ["vendor_name", "vendor_name_en", "vendor_name_ar"],
-    "customer_name": ["customer_name", "customer_name_en", "customer_name_ar"],
-    "name": ["full_name_ar", "full_name_en", "full_name", "name_ar", "name_en", "name"],
-    "license_number": ["license_number"],
-    "expiry_date": ["expiry_date"],
-    "date_of_birth": ["date_of_birth"],
-    "trn": ["trn"],
-    "invoice_number": ["invoice_number"],
-    "total_amount": ["total_amount"],
+# Questions over many documents belong to search, not to a single-field lookup
+MULTI_DOCUMENT = re.compile(
+    r"\bwhich\b|\bhow many\b|\blist\b|\bany\b|\ball\b|\bevery\b|\bcompare\b|\bsum\b|\baverage\b|كم عدد|اي من|جميع|كل ", re.I
+)
+
+# Words that describe the question rather than the subject
+QUESTION_WORDS: Set[str] = {
+    "emirates", "id", "identity", "card", "number", "no", "name", "full", "holder", "person", "date", "birth", "dob", "born",
+    "expiry", "expire", "expires", "expired", "expiration", "valid", "until", "till", "validity", "nationality", "citizen",
+    "citizenship", "trade", "license", "licence", "commercial", "invoice", "total", "amount", "vat", "tax", "registration",
+    "trn", "issue", "issued", "issuing", "authority", "supplier", "vendor", "customer", "client", "buyer", "company",
+    "business", "entity", "document", "documents", "when", "who", "whose", "where", "value", "due", "give", "his", "her",
+    "its", "my", "our", "your", "has", "have", "any", "number?", "details", "latest", "current",
+    "رقم", "الهويه", "هويه", "بطاقه", "البطاقه", "اسم", "الاسم", "تاريخ", "الميلاد", "الانتهاء", "انتهاء", "ينتهي", "تنتهي",
+    "صلاحيه", "الجنسيه", "جنسيه", "رخصه", "الرخصه", "لرخصه", "فاتوره", "الفاتوره", "مبلغ", "المبلغ", "الاجمالي", "اجمالي",
+    "ضريبه", "القيمه", "المضافه", "التسجيل", "الضريبي", "سلطه", "الترخيص", "جهه", "الاصدار", "المورد", "العميل", "الشركه",
+    "صاحب", "متي", "من", "التجاري", "التجاريه", "الاماراتيه",
 }
+
+# Fields that identify the subject of a document
+IDENTITY_FIELDS = {
+    "full_name_en", "full_name_ar", "name_en", "name_ar", "company_name_en", "company_name_ar", "supplier_name",
+    "vendor_name", "customer_name", "id_number", "license_number", "invoice_number", "trn",
+}
+
+_PUNCT = re.compile(r"[^\w؀-ۿ\-/&]+")
+
+
+def _tokens(text: str) -> List[str]:
+    text = re.sub(r"['’]s\b", "", normalize_arabic_text(text))
+    return [t.strip("-/") for t in _PUNCT.sub(" ", text).split() if t.strip("-/")]
+
+
+def subject_tokens(query: str) -> List[str]:
+    """The words that name a person, company or reference."""
+    stop = {normalize_arabic_text(w) for w in RAG_STOPWORDS} | QUESTION_WORDS
+    out = []
+    for t in _tokens(query):
+        if t in stop or len(t) < 3:
+            continue
+        out.append(t)
+    return out
+
+
+def _variants(token: str) -> Set[str]:
+    """Arabic prefixes (ل، ب، و، ال) are attached to names."""
+    out = {token}
+    if re.match(r"^[؀-ۿ]", token):
+        for prefix in ("لل", "ال", "ل", "ب", "و", "ف"):
+            if token.startswith(prefix) and len(token) - len(prefix) >= 3:
+                out.add(token[len(prefix):])
+    return out
+
+
+def _matches(token: str, words: Set[str]) -> bool:
+    for v in _variants(token):
+        if v in words:
+            return True
+        if len(v) >= 4 and any(w.startswith(v) or (len(w) >= 4 and v.startswith(w)) for w in words):
+            return True
+    return False
+
+
+def names_subject(query: str, text: str, context: str = "") -> bool:
+    """
+    False when a question about one field names someone or something the text does not mention,
+    e.g. another person's ID card. General questions always pass.
+    """
+    if not detect_intent(query) or MULTI_DOCUMENT.search(normalize_arabic_text(query)):
+        return True
+    subject = subject_tokens(query) or (subject_tokens(context) if context else [])
+    if not subject:
+        return True
+    words = set(_tokens(text))
+    return any(_matches(t, words) for t in subject)
+
+
+def detect_intent(query: str) -> Optional[Tuple[str, List[str]]]:
+    norm = normalize_arabic_text(query)
+    for name, pattern, fields in INTENTS_COMPILED:
+        if pattern.search(norm):
+            return name, fields
+    return None
+
 
 async def route_and_lookup_structured_field(
     db: AsyncSession,
     tenant_id: str,
     query: str,
-    document_id: Optional[str] = None
+    document_id: Optional[str] = None,
+    mask: bool = False,
+    context: str = "",
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """
-    Evaluates whether the user's question maps to a known structured document field.
-    If yes, fetches the validated field value with exact coordinates and citations directly.
-    - Specific patterns evaluated before generic 'name'.
-    - Exact field names matched (no fuzzy ilike leakage).
-    - Falls back to newest document when document_id is not specified.
-    - Preserves confidence 0.0 without coercing to 1.0.
-    Returns (is_structured, result_dict_or_none).
+    Returns (handled, result). (False, None) means: use document search.
+    `context` is the previous user question, used only to resolve "his"/"its" style follow-ups.
     """
-    norm_query = normalize_arabic_text(query)
-    target_intent = None
-
-    for pattern, field_key in FIELD_INTENT_PATTERNS:
-        if pattern.search(norm_query) or pattern.search(query):
-            target_intent = field_key
-            break
-
-    if not target_intent:
+    intent = detect_intent(query)
+    if not intent or MULTI_DOCUMENT.search(normalize_arabic_text(query)):
         return False, None
+    _, field_names = intent
 
-    exact_fields = INTENT_TO_EXACT_FIELDS.get(target_intent, [target_intent])
-
-    # If document_id not provided, resolve to newest APPROVED document for this tenant
-    is_specific_doc = bool(document_id)
-    if not document_id:
-        doc_stmt = (
-            select(Document.id)
-            .join(ExtractedField, ExtractedField.document_id == Document.id)
-            .where(
-                Document.tenant_id == tenant_id,
-                Document.status == "approved",
-                ExtractedField.field_name.in_(exact_fields)
-            )
-            .order_by(Document.created_at.desc())
-            .limit(1)
-        )
-        newest_doc_id = (await db.execute(doc_stmt)).scalar_one_or_none()
-        if not newest_doc_id:
-            # Fallback to newest approved document overall
-            overall_stmt = select(Document.id).where(Document.tenant_id == tenant_id, Document.status == "approved").order_by(Document.created_at.desc()).limit(1)
-            newest_doc_id = (await db.execute(overall_stmt)).scalar_one_or_none()
-            if not newest_doc_id:
-                return True, None
-        document_id = newest_doc_id
-
-    # Query ExtractedField with strict tenant isolation and exact field matching
+    allowed = ["approved", "needs_review"] if document_id else ["approved"]
     stmt = (
-        select(ExtractedField, Document.file_name, Document.status)
-        .join(Document, ExtractedField.document_id == Document.id)
+        select(Document, DocumentType.code)
+        .outerjoin(DocumentType, Document.document_type_id == DocumentType.id)
+        .join(ExtractedField, ExtractedField.document_id == Document.id)
         .where(
+            Document.tenant_id == tenant_id,
+            Document.status.in_(allowed),
             ExtractedField.tenant_id == tenant_id,
-            ExtractedField.document_id == document_id,
-            ExtractedField.field_name.in_(exact_fields)
+            ExtractedField.field_name.in_(field_names),
+            ExtractedField.value.is_not(None),
         )
         .order_by(Document.created_at.desc())
+        .distinct()
     )
+    if document_id:
+        stmt = stmt.where(Document.id == document_id)
+    rows = (await db.execute(stmt)).all()
+    docs: Dict[str, Tuple[Document, Optional[str]]] = {d.id: (d, code) for d, code in rows}
+    if not docs:
+        return False, None
 
-    res = await db.execute(stmt)
-    records = res.all()
+    norm = normalize_arabic_text(query)
+    hint = next((code for code, pattern in TYPE_HINTS if pattern.search(norm)), None)
+    if hint and not document_id:
+        hinted = {k: v for k, v in docs.items() if v[1] == hint}
+        if hinted:
+            docs = hinted
 
-    if not records:
-        return True, None
+    fields = (
+        await db.execute(
+            select(ExtractedField).where(
+                ExtractedField.tenant_id == tenant_id, ExtractedField.document_id.in_(list(docs))
+            )
+        )
+    ).scalars().all()
+    by_doc: Dict[str, List[ExtractedField]] = {}
+    for f in fields:
+        by_doc.setdefault(f.document_id, []).append(f)
 
-    # Check status: must be approved, or needs_review if specific document_id was requested
-    first_status = records[0][2]
-    if first_status != "approved":
-        if not (is_specific_doc and first_status == "needs_review"):
-            return True, None
+    if not document_id:
+        subject = subject_tokens(query) or (subject_tokens(context) if context else [])
+        if subject:
+            scores: Dict[str, int] = {}
+            for did, (doc, _) in docs.items():
+                words: Set[str] = set(_tokens(re.sub(r"[_.]", " ", doc.file_name)))
+                for f in by_doc.get(did, []):
+                    if f.field_name in IDENTITY_FIELDS and f.value:
+                        words.update(_tokens(f.value))
+                scores[did] = sum(1 for t in subject if _matches(t, words))
+            best = max(scores.values())
+            if best == 0:
+                # The question names someone or something we hold no document for
+                return False, None
+            docs = {did: docs[did] for did, s in scores.items() if s == best}
 
-    # Pick the best record matching language context (Arabic vs English)
-    is_ar_query = bool(re.search(r"[\u0600-\u06FF]", query))
-    best_record = None
+    is_arabic = bool(re.search(r"[؀-ۿ]", query))
+    answers: List[Tuple[Document, ExtractedField]] = []
+    for did, (doc, _) in docs.items():
+        options = [f for f in by_doc.get(did, []) if f.field_name in field_names and f.value]
+        if options:
+            suffix = "_ar" if is_arabic else "_en"
+            options.sort(key=lambda f: (not f.field_name.endswith(suffix), field_names.index(f.field_name)))
+            answers.append((doc, options[0]))
+    if not answers:
+        return False, None
 
-    for f_rec, fn, d_status in records:
-        f_val = f_rec.corrected_value or f_rec.value
-        if not f_val:
-            continue
-        if is_ar_query and "_ar" in f_rec.field_name:
-            best_record = (f_rec, fn, d_status)
-            break
-        elif not is_ar_query and "_en" in f_rec.field_name:
-            best_record = (f_rec, fn, d_status)
-            break
-        elif best_record is None:
-            best_record = (f_rec, fn, d_status)
+    def shown(f: ExtractedField) -> str:
+        return str(mask_pii_value(f.field_name, f.value) if mask else f.value)
 
-    if not best_record:
-        return True, None
+    def note(doc: Document, arabic: bool = False) -> str:
+        if doc.status != "needs_review":
+            return ""
+        return " (قيد المراجعة)" if arabic else " (unreviewed)"
 
-    field_record, file_name, d_status = best_record
-    val = field_record.corrected_value or field_record.value
+    def citation(doc: Document, f: ExtractedField) -> Dict[str, Any]:
+        return {
+            "chunk_id": f.id,
+            "document_id": doc.id,
+            "document_name": doc.file_name,
+            "page": f.page_number,
+            "bounding_box": f.bounding_box,
+            "snippet": f"{f.field_name.replace('_', ' ')}: {shown(f)}{note(doc)}",
+        }
 
-    is_unreviewed = (d_status == "needs_review")
-    unreviewed_suffix_en = " (unreviewed)" if is_unreviewed else ""
-    unreviewed_suffix_ar = " (قيد المراجعة)" if is_unreviewed else ""
+    if len({a[1].value for a in answers}) == 1:
+        doc, f = answers[0]
+        label = f.field_name.replace("_", " ")
+        return True, {
+            "mode": "structured_field",
+            "field_name": f.field_name,
+            "answer": f"The {label} is: {shown(f)}{note(doc)} (from {doc.file_name})",
+            "answer_ar": f"{label}: {shown(f)}{note(doc, True)} (من {doc.file_name})",
+            "confidence": f.confidence if f.confidence is not None else 0.0,
+            "citations": [citation(doc, f)],
+        }
 
-    citation = {
-        "chunk_id": field_record.id,
-        "document_id": field_record.document_id,
-        "document_name": file_name,
-        "page": field_record.page_number,
-        "bounding_box": field_record.bounding_box,
-        "snippet": f"Field '{field_record.field_name}': {val}{unreviewed_suffix_en}"
-    }
-
-    # CRITICAL: Preserve 0.0 confidence; do not coerce to 1.0
-    field_confidence = field_record.confidence if field_record.confidence is not None else 1.0
-
+    listed = answers[:5]
+    names = "; ".join(f"{doc.file_name}: {shown(f)}{note(doc)}" for doc, f in listed)
+    more = f" and {len(answers) - 5} more" if len(answers) > 5 else ""
+    more_ar = f" و{len(answers) - 5} أخرى" if len(answers) > 5 else ""
     return True, {
-        "mode": "structured_field",
-        "field_name": field_record.field_name,
-        "answer": f"The {field_record.field_name.replace('_', ' ')} is: {val}{unreviewed_suffix_en}",
-        "answer_ar": f"قيمة {field_record.field_name}: {val}{unreviewed_suffix_ar}",
-        "confidence": field_confidence,
-        "citations": [citation]
+        "mode": "clarification",
+        "field_name": listed[0][1].field_name,
+        "answer": f"{len(answers)} documents match, so please say which person, company or reference you mean. {names}{more}.",
+        "answer_ar": f"يوجد {len(answers)} مستندات مطابقة، يرجى تحديد الشخص أو الشركة أو المرجع. {names}{more_ar}.",
+        "confidence": 0.0,
+        "citations": [citation(doc, f) for doc, f in listed],
     }

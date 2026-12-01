@@ -11,7 +11,7 @@ import { SchemasScreen } from "@/components/screens/SchemasScreen";
 import { GovernanceScreen } from "@/components/screens/GovernanceScreen";
 import { WelcomeScreen } from "@/components/screens/WelcomeScreen";
 import { LandingScreen } from "@/components/screens/LandingScreen";
-import { LoginModal } from "@/components/screens/LoginModal";
+import { DemoEntryScreen } from "@/components/screens/DemoEntryScreen";
 import { CommandPalette } from "@/components/common/CommandPalette";
 import { UploadModal } from "@/components/common/UploadModal";
 import { CheckCircle2, AlertCircle, Info } from "lucide-react";
@@ -26,15 +26,50 @@ export function Shell() {
     setIsUploadModalOpen,
     isCommandPaletteOpen,
     setIsCommandPaletteOpen,
+    userRole,
   } = useApp();
-  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
 
-  // Logged-out users see only login
+  // Ctrl/Cmd+K opens the palette, Ctrl/Cmd+U the upload dialog
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setIsCommandPaletteOpen(!isCommandPaletteOpen);
+      } else if (key === "u" && userRole !== "viewer") {
+        e.preventDefault();
+        setIsCommandPaletteOpen(false);
+        setIsUploadModalOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isAuthenticated, isCommandPaletteOpen, setIsCommandPaletteOpen, setIsUploadModalOpen, userRole]);
+
+  const toastList = toasts.length > 0 && (
+    <div className="fixed bottom-4 end-4 z-[60] flex flex-col gap-2 max-w-sm pointer-events-none" role="status">
+      {toasts.map((toast) => (
+        <ToastItem key={toast.id} toast={toast} onDismiss={dismissToast} />
+      ))}
+    </div>
+  );
+
+  const overlays = (
+    <>
+      <CommandPalette isOpen={isCommandPaletteOpen} onClose={() => setIsCommandPaletteOpen(false)} />
+      <UploadModal isOpen={isUploadModalOpen} onClose={() => setIsUploadModalOpen(false)} />
+      {toastList}
+    </>
+  );
+
   if (!isAuthenticated) {
     return (
-      <div className="flex h-screen w-screen bg-zinc-950 items-center justify-center p-4">
-        <LoginModal isOpen={true} onClose={() => {}} />
-      </div>
+      <>
+        <DemoEntryScreen />
+        {toastList}
+      </>
     );
   }
 
@@ -42,10 +77,11 @@ export function Shell() {
   if (currentScreen === "landing") {
     return (
       <div className="min-h-screen bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-50 flex flex-col">
-        <Header onOpenLoginModal={() => setIsLoginModalOpen(true)} />
+        <Header />
         <main className="flex-1">
           <LandingScreen />
         </main>
+        {overlays}
       </div>
     );
   }
@@ -68,8 +104,9 @@ export function Shell() {
       case "governance":
       case "audit":
       case "settings":
+        return <GovernanceScreen key="audit" initialTab="audit" />;
       case "team":
-        return <GovernanceScreen />;
+        return <GovernanceScreen key="team" initialTab="team" />;
       case "welcome":
         return <WelcomeScreen />;
       default:
@@ -85,7 +122,7 @@ export function Shell() {
       {/* Main Content Viewport */}
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
         {/* Sticky Header */}
-        <Header onOpenLoginModal={() => setIsLoginModalOpen(true)} />
+        <Header />
 
         {/* Dynamic Screen Viewport */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
@@ -93,32 +130,7 @@ export function Shell() {
         </main>
       </div>
 
-      {/* ⌘K Command Palette Modal */}
-      <CommandPalette
-        isOpen={isCommandPaletteOpen}
-        onClose={() => setIsCommandPaletteOpen(false)}
-      />
-
-      {/* Upload Modal */}
-      <UploadModal
-        isOpen={isUploadModalOpen}
-        onClose={() => setIsUploadModalOpen(false)}
-      />
-
-      {/* Login & User Profile Modal */}
-      <LoginModal
-        isOpen={isLoginModalOpen}
-        onClose={() => setIsLoginModalOpen(false)}
-      />
-
-      {/* Live Toast Notifications */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
-          {toasts.map((toast) => (
-            <ToastItem key={toast.id} toast={toast} onDismiss={dismissToast} />
-          ))}
-        </div>
-      )}
+      {overlays}
     </div>
   );
 }
@@ -133,21 +145,20 @@ function ToastItem({
   const [isFading, setIsFading] = useState(false);
 
   useEffect(() => {
-    // Shade / fade out starting after 2 seconds
-    const fadeTimer = setTimeout(() => {
-      setIsFading(true);
-    }, 2000);
+    // Errors stay longer so they can be read
+    const visible = toast.type === "error" ? 7000 : 3000;
+    const fadeTimer = setTimeout(() => setIsFading(true), visible);
 
     // Completely dismiss after the 350ms smooth transition
     const dismissTimer = setTimeout(() => {
       onDismiss(toast.id);
-    }, 2350);
+    }, visible + 350);
 
     return () => {
       clearTimeout(fadeTimer);
       clearTimeout(dismissTimer);
     };
-  }, [toast.id, onDismiss]);
+  }, [toast.id, toast.type, onDismiss]);
 
   return (
     <div

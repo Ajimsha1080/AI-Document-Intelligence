@@ -1,4 +1,5 @@
 import type { Config } from "tailwindcss";
+import animate from "tailwindcss-animate";
 
 const config: Config = {
   darkMode: "class",
@@ -6,6 +7,7 @@ const config: Config = {
     "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/components/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/app/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/context/**/*.{ts,tsx}",
   ],
   theme: {
     extend: {
@@ -79,11 +81,14 @@ const config: Config = {
       },
       boxShadow: {
         xs: "0 1px 2px 0 rgba(0, 0, 0, 0.04)",
+        "2xs": "0 1px 1px 0 rgba(0, 0, 0, 0.03)",
       },
+      backdropBlur: { xs: "4px" },
+      transitionDuration: { "350": "350ms" },
       fontFamily: {
         sans: [
-          "Inter",
-          "Noto Sans Arabic",
+          "Inter Variable",
+          "Noto Sans Arabic Variable",
           "-apple-system",
           "BlinkMacSystemFont",
           "Segoe UI",
@@ -93,8 +98,8 @@ const config: Config = {
           "sans-serif",
         ],
         arabic: [
-          "Inter",
-          "Noto Sans Arabic",
+          "Inter Variable",
+          "Noto Sans Arabic Variable",
           "-apple-system",
           "BlinkMacSystemFont",
           "Segoe UI",
@@ -104,8 +109,8 @@ const config: Config = {
           "sans-serif",
         ],
         mono: [
-          "Inter",
-          "Noto Sans Arabic",
+          "Inter Variable",
+          "Noto Sans Arabic Variable",
           "-apple-system",
           "BlinkMacSystemFont",
           "Segoe UI",
@@ -131,7 +136,7 @@ const config: Config = {
       },
     },
   },
-  plugins: [],
+  plugins: [animate],
 };
 
 export default config;

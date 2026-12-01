@@ -7,22 +7,36 @@ import logging
 from typing import Dict, Any, List, Optional, Tuple
 from PIL import Image
 
+from app.core.config import settings
 from app.services.model_engine.base import (
     BaseModelProvider,
     ClassificationResult,
     ExtractionResult,
-    ExtractedFieldData,
     BoundingBox,
     DocumentPageLayout
 )
-from app.pipeline.preprocessor import ImagePreprocessor
-from app.pipeline.emirates_id_parser import (
-    normalize_arabic_digits,
-    validate_emirates_id_number,
-    parse_date_string
+from app.services.model_engine.field_extraction import (
+    EMIRATES_ID_FIELDS,
+    empty_field,
+    extract_by_labels,
+    extract_emirates_id,
+    normalize_specs,
+)
+from app.pipeline.emirates_id_parser import normalize_arabic_digits, validate_emirates_id_number
+from app.services.document_text_extractor import (
+    PDFIUM_LOCK,
+    TEXT_PAGE_HEIGHT,
+    TEXT_PAGE_WIDTH,
+    extract_structured_pages_text,
+    layout_text_page,
+    safe_render_scale,
 )
 
 logger = logging.getLogger("local_ocr_adapter")
+
+MAX_CHARS_PER_PDF_PAGE = 30000
+# Invisible direction marks Tesseract adds around Arabic words
+BIDI_MARKS = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 class LocalOCRAdapter(BaseModelProvider):
     """
@@ -36,6 +50,10 @@ class LocalOCRAdapter(BaseModelProvider):
 
     def __init__(self):
         self._cache: Dict[str, Tuple[List[Dict[str, Any]], List[DocumentPageLayout], str]] = {}
+        # Pages that needed OCR but were beyond MAX_OCR_PAGES in the last document
+        self.skipped_ocr_pages = 0
+        # First scanned pages, kept for the English-only second pass
+        self._ocr_images: Dict[int, Image.Image] = {}
 
     @classmethod
     def get_tesseract_cmd(cls) -> Optional[str]:
@@ -77,156 +95,190 @@ class LocalOCRAdapter(BaseModelProvider):
     def _get_tesseract_cmd(self) -> Optional[str]:
         return self.get_tesseract_cmd()
 
+    @staticmethod
+    def _token(text, x, y, width, height, conf, page_number, visual, **extra) -> Dict[str, Any]:
+        return {
+            "text": text,
+            "box": BoundingBox(x=round(x, 4), y=round(y, 4), width=round(width, 4), height=round(height, 4)),
+            "conf": conf,
+            "left": x,
+            "top": y,
+            "right": x + width,
+            "bottom": y + height,
+            "center_x": x + width / 2,
+            "center_y": y + height / 2,
+            "page_number": page_number,
+            # visual: x positions follow what is seen on the page (matters for right-to-left text)
+            "visual": visual,
+            **extra,
+        }
+
     def _build_tokens_from_plain_text(self, text: str, page_number: int) -> List[Dict[str, Any]]:
+        """Tokens for text/Office pages, positioned exactly as the preview renders them."""
+        return [
+            self._token(w["text"], w["x"], w["y"], w["width"], w["height"], 0.99, page_number, False)
+            for w in layout_text_page(text)
+        ]
+
+    def _pdf_page_tokens(self, page, page_number: int) -> List[Dict[str, Any]]:
+        """Words of a digital PDF page with their real positions."""
+        import ctypes
+        import pypdfium2.raw as pdfium_c
+
+        textpage = page.get_textpage()
         tokens: List[Dict[str, Any]] = []
-        lines = text.splitlines()
-        total_lines = max(1, len(lines))
-        for line_idx, line in enumerate(lines):
-            words = [w for w in line.split() if w]
-            if not words:
-                continue
-            row_y = round(min(0.95, 0.06 + (line_idx / max(42, total_lines)) * 0.88), 4)
-            col_step = min(0.085, 0.86 / max(1, len(words)))
-            for w_idx, w in enumerate(words):
-                col_x = round(min(0.90, 0.04 + w_idx * col_step), 4)
-                tokens.append({
-                    "text": w,
-                    "box": BoundingBox(x=col_x, y=row_y, width=0.055, height=0.02, page=page_number),
-                    "conf": 0.99,
-                    "left": col_x,
-                    "top": row_y,
-                    "right": round(col_x + 0.055, 4),
-                    "bottom": round(row_y + 0.02, 4),
-                    "center_x": round(col_x + 0.0275, 4),
-                    "center_y": round(row_y + 0.01, 4),
-                    "page_number": page_number,
-                    "line_num": line_idx,
-                    "block_num": 0,
-                })
+        chars: List[str] = []
+        boxes: List[Tuple[float, float, float, float]] = []
+
+        def to_unit(px: float, py: float) -> Tuple[float, float]:
+            # Handles page rotation and crop boxes
+            dx, dy = ctypes.c_int(), ctypes.c_int()
+            pdfium_c.FPDF_PageToDevice(page, 0, 0, 10000, 10000, 0, px, py, dx, dy)
+            return min(1.0, max(0.0, dx.value / 10000)), min(1.0, max(0.0, dy.value / 10000))
+
+        def flush():
+            if chars and boxes:
+                x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+                x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+                tokens.append(self._token(
+                    "".join(chars), x0, y0, max(0.001, x1 - x0), max(0.001, y1 - y0), 0.99, page_number, True
+                ))
+            chars.clear()
+            boxes.clear()
+
+        try:
+            for i in range(min(textpage.count_chars(), MAX_CHARS_PER_PDF_PAGE)):
+                code = pdfium_c.FPDFText_GetUnicode(textpage, i)
+                ch = chr(code) if code else " "
+                if ch.isspace() or not ch.isprintable():
+                    flush()
+                    continue
+                l, b, r, t = textpage.get_charbox(i, loose=True)
+                ux0, uy0 = to_unit(l, t)
+                ux1, uy1 = to_unit(r, b)
+                box = (min(ux0, ux1), min(uy0, uy1), max(ux0, ux1), max(uy0, uy1))
+                # A large jump without a space starts a new word
+                if boxes:
+                    height = max(0.001, box[3] - box[1])
+                    if abs(box[1] - boxes[-1][1]) > height or box[0] - boxes[-1][2] > height or boxes[-1][0] - box[2] > height:
+                        flush()
+                chars.append(ch)
+                boxes.append(box)
+            flush()
+        finally:
+            textpage.close()
         return tokens
+
+    def _page_layout(self, page_number: int, width: int, height: int, tokens) -> DocumentPageLayout:
+        return DocumentPageLayout(
+            page_number=page_number,
+            width=max(1, int(width)),
+            height=max(1, int(height)),
+            blocks=[{"text": t["text"], "box": t["box"]} for t in tokens],
+        )
 
     def _get_document_tokens_and_pages(
         self,
-        document_bytes: bytes
+        document_bytes: bytes,
+        mime_type: Optional[str] = None,
+        filename: str = "",
     ) -> Tuple[List[Dict[str, Any]], List[DocumentPageLayout], str]:
         """
-        Extracts tokens and pages once per document with caching.
-        Supports digital/scanned multi-page PDFs, multi-frame images (TIFF/GIF/WEBP),
-        single raster images (PNG/JPG/BMP), OOXML Office documents (.docx/.xlsx/.pptx),
-        and UTF-8 structured text files (.txt/.csv/.md/.json).
+        Extracts tokens and pages once per document.
+        Supports PDFs (digital or scanned), single and multi-frame images, Office files and text files.
         """
         doc_hash = hashlib.sha256(document_bytes).hexdigest()
         if doc_hash in self._cache:
             return self._cache[doc_hash]
 
-        from app.services.document_text_extractor import extract_structured_pages_text
-
         all_tokens: List[Dict[str, Any]] = []
         pages: List[DocumentPageLayout] = []
         has_ocr = self.is_available()
+        self.skipped_ocr_pages = 0
+        self._ocr_images = {}
+        ocr_used = 0
 
-        structured_pages = extract_structured_pages_text(document_bytes)
+        structured_pages = extract_structured_pages_text(document_bytes, mime_type=mime_type, filename=filename)
         if structured_pages is not None:
-            for page_idx, page_text in enumerate(structured_pages, start=1):
-                p_tokens = self._build_tokens_from_plain_text(page_text, page_idx)
+            for page_number, page_text in enumerate(structured_pages, start=1):
+                p_tokens = self._build_tokens_from_plain_text(page_text, page_number)
                 all_tokens.extend(p_tokens)
-                pages.append(
-                    DocumentPageLayout(
-                        page_number=page_idx,
-                        width=1240,
-                        height=1754,
-                        blocks=[{"text": t["text"], "box": t["box"]} for t in p_tokens],
-                    )
-                )
+                pages.append(self._page_layout(page_number, TEXT_PAGE_WIDTH, TEXT_PAGE_HEIGHT, p_tokens))
         elif document_bytes.startswith(b"%PDF"):
-            try:
-                import pypdfium2 as pdfium
+            import pypdfium2 as pdfium
+            with PDFIUM_LOCK:
                 pdf = pdfium.PdfDocument(document_bytes)
-                num_pages = len(pdf)
-                for page_idx in range(num_pages):
-                    page = pdf[page_idx]
-                    page_w, page_h = page.get_size()
-                    img_w = max(1, int(round(page_w * 2.0)))
-                    img_h = max(1, int(round(page_h * 2.0)))
-                    p_tokens: List[Dict[str, Any]] = []
-
-                    # Fast digital PDF text extraction first; fallback to Tesseract for scanned pages
-                    try:
-                        textpage = page.get_textpage()
-                        digital_text = (textpage.get_text_range() or "").strip()
-                        if len(digital_text) >= 15:
-                            p_tokens = self._build_tokens_from_plain_text(digital_text, page_idx + 1)
-                    except Exception:
-                        p_tokens = []
-
-                    if not p_tokens and has_ocr:
-                        pil_img = page.render(scale=2.0).to_pil()
-                        img_w, img_h = pil_img.size
-                        buf = io.BytesIO()
-                        pil_img.save(buf, format="PNG")
-                        p_bytes = buf.getvalue()
-                        try:
-                            p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h, page_number=page_idx + 1)
-                        except TypeError:
-                            p_tokens = self._extract_tokens_with_boxes(p_bytes, img_w, img_h)
-
-                    all_tokens.extend(p_tokens)
-                    pages.append(DocumentPageLayout(
-                        page_number=page_idx + 1,
-                        width=img_w,
-                        height=img_h,
-                        blocks=[{"text": t["text"], "box": t["box"]} for t in p_tokens]
-                    ))
-            except Exception as e:
-                logger.warning(f"Failed to extract tokens from PDF: {e}")
-        else:
+                page_total = len(pdf)
             try:
-                with Image.open(io.BytesIO(document_bytes)) as img:
-                    n_frames = max(1, int(getattr(img, "n_frames", 1)))
-                    for frame_idx in range(n_frames):
-                        if n_frames > 1:
-                            img.seek(frame_idx)
-                        frame_img = img.copy()
-                        if frame_img.mode not in ("RGB", "RGBA"):
-                            frame_img = frame_img.convert("RGB")
-                        img_w, img_h = frame_img.size
-                        p_tokens: List[Dict[str, Any]] = []
-                        if has_ocr:
-                            if n_frames > 1:
-                                f_buf = io.BytesIO()
-                                frame_img.save(f_buf, format="PNG")
-                                frame_bytes = f_buf.getvalue()
+                for page_idx in range(page_total):
+                    page_number = page_idx + 1
+                    image = None
+                    with PDFIUM_LOCK:
+                        page = pdf[page_idx]
+                        width, height = page.get_size()
+                        p_tokens = self._pdf_page_tokens(page, page_number)
+                        needs_ocr = sum(len(t["text"]) for t in p_tokens) < 15
+                        if needs_ocr and has_ocr:
+                            if ocr_used < settings.MAX_OCR_PAGES:
+                                ocr_used += 1
+                                # 300 DPI equivalent, capped for oversized pages
+                                image = page.render(scale=safe_render_scale(page, 3.0)).to_pil().copy()
                             else:
-                                frame_bytes = document_bytes
-                            try:
-                                p_tokens = self._extract_tokens_with_boxes(
-                                    frame_bytes, img_w, img_h, page_number=frame_idx + 1
-                                )
-                            except TypeError:
-                                p_tokens = self._extract_tokens_with_boxes(frame_bytes, img_w, img_h)
-                        all_tokens.extend(p_tokens)
-                        pages.append(
-                            DocumentPageLayout(
-                                page_number=frame_idx + 1,
-                                width=img_w,
-                                height=img_h,
-                                blocks=[{"text": t["text"], "box": t["box"]} for t in p_tokens],
-                            )
-                        )
-            except Exception:
-                pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
+                                self.skipped_ocr_pages += 1
+                        page.close()
+                    if image is not None:
+                        p_tokens = self._ocr_image(image, page_number)
+                        if len(self._ocr_images) < 3:
+                            self._ocr_images[page_number] = image
+                        width, height = image.size
+                    all_tokens.extend(p_tokens)
+                    pages.append(self._page_layout(page_number, width, height, p_tokens))
+            finally:
+                with PDFIUM_LOCK:
+                    pdf.close()
+        else:
+            with Image.open(io.BytesIO(document_bytes)) as img:
+                n_frames = max(1, int(getattr(img, "n_frames", 1)))
+                for frame_idx in range(n_frames):
+                    if n_frames > 1:
+                        img.seek(frame_idx)
+                    frame = img.convert("RGB")
+                    p_tokens = []
+                    if has_ocr:
+                        if ocr_used < settings.MAX_OCR_PAGES:
+                            ocr_used += 1
+                            if n_frames > 1:
+                                # Single images were already preprocessed by the pipeline
+                                from app.pipeline.preprocessor import ImagePreprocessor, map_box_to_original
+                                buf = io.BytesIO()
+                                frame.save(buf, format="PNG")
+                                cleaned, meta = ImagePreprocessor.preprocess_image(buf.getvalue())
+                                with Image.open(io.BytesIO(cleaned)) as clean_img:
+                                    p_tokens = self._ocr_image(clean_img.convert("RGB"), frame_idx + 1)
+                                for i, t in enumerate(p_tokens):
+                                    x, y, bw, bh = map_box_to_original(
+                                        t["left"], t["top"], t["right"] - t["left"], t["bottom"] - t["top"], meta["transforms"]
+                                    )
+                                    extra = {k: t[k] for k in ("ocr", "line_num", "par_num", "block_num")}
+                                    p_tokens[i] = self._token(t["text"], x, y, bw, bh, t["conf"], frame_idx + 1, True, **extra)
+                            else:
+                                p_tokens = self._ocr_image(frame, frame_idx + 1)
+                                self._ocr_images[frame_idx + 1] = frame
+                        else:
+                            self.skipped_ocr_pages += 1
+                    all_tokens.extend(p_tokens)
+                    pages.append(self._page_layout(frame_idx + 1, frame.width, frame.height, p_tokens))
 
         if not pages:
             pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
 
-        full_text = " ".join(t.get("text", "") for t in all_tokens)
+        full_text = " ".join(t["text"] for t in all_tokens)
         self._cache[doc_hash] = (all_tokens, pages, full_text)
         return all_tokens, pages, full_text
 
     def _can_process_without_ocr(self, document_bytes: bytes) -> bool:
         if document_bytes.startswith(b"%PDF"):
             return True
-        from app.services.document_text_extractor import extract_structured_pages_text
         return extract_structured_pages_text(document_bytes) is not None
 
     async def classify_document(self, document_bytes: bytes, filename: str = "") -> ClassificationResult:
@@ -278,7 +330,7 @@ class LocalOCRAdapter(BaseModelProvider):
         # 3. Commercial Invoice Markers
         if any(m in combined for m in ["tax invoice", "commercial invoice", "invoice no", "فاتورة ضريبية", "فاتورة"]):
             scores["commercial_invoice"] += 8
-        if any(m in combined for m in ["trn", "tax registration number", "رقم التسجيل الضريبي"]):
+        if re.search(r"\btrn\b", combined) or any(m in combined for m in ["tax registration number", "رقم التسجيل الضريبي"]):
             scores["commercial_invoice"] += 8
         if any(m in combined for m in ["vat amount", "total amount", "المبلغ الإجمالي"]):
             scores["commercial_invoice"] += 4
@@ -291,29 +343,6 @@ class LocalOCRAdapter(BaseModelProvider):
 
         return ClassificationResult(document_type_code="unknown", confidence=0.30, language=lang)
 
-    @staticmethod
-    def _union_token_boxes(tokens: List[Dict[str, Any]]) -> Optional[BoundingBox]:
-        """Builds field bounding box from actual OCR tokens (union of token boxes), normalized to 0-1."""
-        if not tokens:
-            return None
-        min_x = min(t["left"] for t in tokens)
-        min_y = min(t["top"] for t in tokens)
-        max_r = max(t["right"] for t in tokens)
-        max_b = max(t["bottom"] for t in tokens)
-        return BoundingBox(
-            x=round(min_x, 4),
-            y=round(min_y, 4),
-            width=round(max(0.001, max_r - min_x), 4),
-            height=round(max(0.001, max_b - min_y), 4)
-        )
-
-    @staticmethod
-    def _average_token_confidence(tokens: List[Dict[str, Any]]) -> float:
-        """Computes field confidence from OCR token confidences."""
-        if not tokens:
-            return 0.0
-        return round(sum(t["conf"] for t in tokens) / len(tokens), 2)
-
     async def extract_fields(
         self,
         document_bytes: bytes,
@@ -321,544 +350,110 @@ class LocalOCRAdapter(BaseModelProvider):
         schema_definition: Dict[str, Any]
     ) -> ExtractionResult:
         """
-        Extracts fields using local OCR tokens.
-        If Tesseract is not installed, returns empty fields with confidence 0.0.
+        Extracts fields from document tokens.
+        If OCR is required but not installed, returns empty fields with confidence 0.0.
         """
-        # If no Tesseract and format requires raster OCR, return empty fields with 0 confidence
+        specs = normalize_specs(schema_definition)
+        if not specs:
+            from app.schemas.document_type import DEFAULT_DOCUMENT_TYPES
+            default = next((d for d in DEFAULT_DOCUMENT_TYPES if d["code"] == document_type_code), None)
+            if default:
+                specs = normalize_specs(default["schema"].model_dump())
+
         if not self.is_available() and not self._can_process_without_ocr(document_bytes):
-            expected_keys = []
+            keys = [s["key"] for s in specs]
             if document_type_code == "emirates_id":
-                expected_keys = ["id_number", "full_name_ar", "full_name_en", "nationality_ar", "nationality_en", "expiry_date", "date_of_birth"]
-            elif schema_definition and "fields" in schema_definition:
-                expected_keys = [f.get("key") or f.get("name") for f in schema_definition["fields"] if f.get("key") or f.get("name")]
-            empty_fields = [
-                ExtractedFieldData(field_name=k, value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None)
-                for k in expected_keys
-            ]
+                keys = list(dict.fromkeys(["id_number"] + [s["key"] for s in EMIRATES_ID_FIELDS] + keys))
             return ExtractionResult(
                 document_type_code=document_type_code,
                 overall_confidence=0.0,
-                fields=empty_fields,
+                fields=[empty_field(k) for k in keys],
                 pages=[DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])],
-                is_mock=False,
                 backend_used="local_no_ocr"
             )
 
-        # Retrieve cached or extracted tokens and pages (runs once)
-        tokens, pages, full_text = self._get_document_tokens_and_pages(document_bytes)
-        normalized_full_text = normalize_arabic_digits(full_text)
-
-        fields: List[ExtractedFieldData] = []
-
+        tokens, pages, _ = self._get_document_tokens_and_pages(document_bytes)
         if document_type_code == "emirates_id":
-            fields = self._parse_emirates_id(tokens, full_text, normalized_full_text)
-        elif document_type_code == "uae_trade_license":
-            from app.schemas.document_type import DEFAULT_TRADE_LICENSE_SCHEMA
-            eff_schema = schema_definition if (schema_definition and schema_definition.get("fields")) else DEFAULT_TRADE_LICENSE_SCHEMA.model_dump()
-            fields = self._parse_schema_driven_fields(eff_schema, tokens, full_text)
-        elif document_type_code == "commercial_invoice":
-            from app.schemas.document_type import DEFAULT_COMMERCIAL_INVOICE_SCHEMA
-            eff_schema = schema_definition if (schema_definition and schema_definition.get("fields")) else DEFAULT_COMMERCIAL_INVOICE_SCHEMA.model_dump()
-            fields = self._parse_schema_driven_fields(eff_schema, tokens, full_text)
+            fields = extract_emirates_id(specs, tokens)
         else:
-            fields = self._parse_schema_driven_fields(schema_definition or {}, tokens, full_text)
+            fields = extract_by_labels(specs, tokens)
+        fields = self._fill_from_english_pass(document_type_code, specs, fields)
 
-        found_fields = [f for f in fields if f.value is not None]
-        overall_conf = (
-            sum(f.confidence for f in found_fields) / len(found_fields)
-            if found_fields else 0.0
-        )
-
+        found = [f for f in fields if f.value is not None]
+        overall = sum(f.confidence for f in found) / len(found) if found else 0.0
         return ExtractionResult(
             document_type_code=document_type_code,
-            overall_confidence=round(overall_conf, 2),
+            overall_confidence=round(overall, 2),
             fields=fields,
             pages=pages,
-            is_mock=False,
             backend_used=self.backend_name
         )
 
-    def _extract_tokens_with_boxes(
-        self,
-        img_bytes: bytes,
-        img_w: int,
-        img_h: int,
-        page_number: int = 1
-    ) -> List[Dict[str, Any]]:
-        """Extracts OCR word tokens and bounding boxes from raster image via Tesseract."""
-        tess_cmd = self.get_tesseract_cmd()
+    def _fill_from_english_pass(self, document_type_code, specs, fields):
+        """
+        The combined Arabic+English model often drops digits and Latin text that follow Arabic words.
+        Re-reads the first pages in English only, to fill fields the first pass missed.
+        """
+        def needs_retry(f) -> bool:
+            if f.field_name.endswith("_ar"):
+                return False
+            if f.field_name == "id_number" and f.value:
+                return not validate_emirates_id_number(f.value)[0]
+            if f.field_name == "trn" and f.value:
+                return re.fullmatch(r"100\d{12}", f.value) is None
+            return f.value is None
+
+        if not self._ocr_images or not any(needs_retry(f) for f in fields):
+            return fields
         tokens = []
+        for page_number, image in self._ocr_images.items():
+            tokens.extend(self._ocr_image(image, page_number, lang="eng"))
+        if document_type_code == "emirates_id":
+            second = extract_emirates_id(specs, tokens)
+        else:
+            second = extract_by_labels(specs, tokens)
+        by_key = {f.field_name: f for f in second}
+
+        merged = []
+        for f in fields:
+            alt = by_key.get(f.field_name)
+            if alt and alt.value and needs_retry(f):
+                typed = f.field_name in ("id_number", "trn", "sex") or any(
+                    s["key"] == f.field_name and s.get("data_type") in ("date", "number", "currency") for s in specs
+                )
+                # Free text next to unread Arabic is unreliable: require solid confidence
+                if (typed or alt.confidence >= 0.8) and (f.value is None or not needs_retry(alt)):
+                    f = alt
+            merged.append(f)
+        return merged
+
+    def _ocr_image(self, img: Image.Image, page_number: int, lang: str = "ara+eng") -> List[Dict[str, Any]]:
+        """OCR word tokens with boxes via Tesseract."""
+        tess_cmd = self.get_tesseract_cmd()
         if not tess_cmd:
-            return tokens
-
-        try:
-            import pytesseract
-            pytesseract.pytesseract.tesseract_cmd = tess_cmd
-            img = Image.open(io.BytesIO(img_bytes))
-            data = pytesseract.image_to_data(img, lang="ara+eng", output_type=pytesseract.Output.DICT)
-            n_boxes = len(data.get("text", []))
-            for i in range(n_boxes):
-                text = str(data["text"][i]).strip()
-                raw_conf = data["conf"][i]
-                conf_val = float(raw_conf) if str(raw_conf).strip() not in ["-1", ""] else -1.0
-                if text and conf_val >= 0:
-                    left = float(data["left"][i])
-                    top = float(data["top"][i])
-                    width = float(data["width"][i])
-                    height = float(data["height"][i])
-                    norm_x = round(left / img_w, 4)
-                    norm_y = round(top / img_h, 4)
-                    norm_w = round(width / img_w, 4)
-                    norm_h = round(height / img_h, 4)
-                    norm_conf = max(0.0, min(1.0, round(conf_val / 100.0, 4)))
-                    tokens.append({
-                        "text": text,
-                        "box": BoundingBox(
-                            x=norm_x,
-                            y=norm_y,
-                            width=norm_w,
-                            height=norm_h,
-                            page=page_number
-                        ),
-                        "conf": norm_conf,
-                        "left": norm_x,
-                        "top": norm_y,
-                        "right": round(norm_x + norm_w, 4),
-                        "bottom": round(norm_y + norm_h, 4),
-                        "center_x": round(norm_x + norm_w / 2, 4),
-                        "center_y": round(norm_y + norm_h / 2, 4),
-                        "page_number": page_number,
-                        "line_num": data.get("line_num", [0])[i],
-                        "block_num": data.get("block_num", [0])[i]
-                    })
-        except Exception as e:
-            logger.warning(f"Tesseract token extraction failed: {e}")
-
+            return []
+        import pytesseract
+        pytesseract.pytesseract.tesseract_cmd = tess_cmd
+        data = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT, timeout=120)
+        img_w, img_h = img.size
+        tokens = []
+        for i, raw in enumerate(data.get("text", [])):
+            text = BIDI_MARKS.sub("", str(raw)).strip()
+            conf = float(data["conf"][i]) if str(data["conf"][i]).strip() else -1.0
+            if not text or conf < 0:
+                continue
+            tokens.append(self._token(
+                text,
+                float(data["left"][i]) / img_w,
+                float(data["top"][i]) / img_h,
+                float(data["width"][i]) / img_w,
+                float(data["height"][i]) / img_h,
+                max(0.0, min(1.0, round(conf / 100.0, 4))),
+                page_number,
+                True,
+                ocr=True,
+                line_num=data["line_num"][i],
+                par_num=data["par_num"][i],
+                block_num=data["block_num"][i],
+            ))
         return tokens
-
-    def _parse_emirates_id(
-        self,
-        tokens: List[Dict[str, Any]],
-        full_text: str,
-        norm_text: str
-    ) -> List[ExtractedFieldData]:
-        """Parses Emirates ID fields by layout proximity and token bounding box unions."""
-        fields: List[ExtractedFieldData] = []
-
-        # 1. ID Number (784-YYYY-NNNNNNN-C)
-        matched_id_tokens: List[Dict[str, Any]] = []
-        raw_id: Optional[str] = None
-        formatted_id: Optional[str] = None
-        is_valid_id = False
-
-        for t in tokens:
-            norm_t = normalize_arabic_digits(t["text"])
-            m = re.search(r"(?:784[\-\s]?)?(?:\d{4})[\-\s]?(?:\d{7})[\-\s]?(?:\d)", norm_t)
-            if not m and "784" in norm_t:
-                m = re.search(r"784[\-\s]?\d{2,4}[\-\s]?[0-9A-Za-z\!]+", norm_t)
-            if m:
-                candidate = m.group(0)
-                valid, fid, _ = validate_emirates_id_number(candidate)
-                if valid or len(re.sub(r"\D", "", candidate)) >= 5:
-                    matched_id_tokens = [t]
-                    raw_id = t["text"]
-                    clean_cand = re.sub(r"[^\d\-]", "", candidate)
-                    formatted_id = fid if valid else (clean_cand if len(clean_cand) >= 7 else candidate)
-                    is_valid_id = valid
-                    break
-
-        if not matched_id_tokens:
-            for i in range(len(tokens)):
-                window = []
-                acc_text = ""
-                for j in range(i, min(i + 7, len(tokens))):
-                    if abs(tokens[j]["center_y"] - tokens[i]["center_y"]) > 0.035:
-                        break
-                    window.append(tokens[j])
-                    acc_text += normalize_arabic_digits(tokens[j]["text"])
-                    m = re.search(r"(?:784[\-\s]?)?(?:\d{4})[\-\s]?(?:\d{7})[\-\s]?(?:\d)", acc_text)
-                    if m:
-                        candidate = m.group(0)
-                        valid, fid, _ = validate_emirates_id_number(candidate)
-                        if valid:
-                            matched_id_tokens = window
-                            raw_id = " ".join(tok["text"] for tok in window)
-                            formatted_id = fid
-                            is_valid_id = True
-                            break
-                if matched_id_tokens:
-                    break
-
-        if matched_id_tokens:
-            fields.append(ExtractedFieldData(
-                field_name="id_number",
-                value=formatted_id if is_valid_id else raw_id,
-                raw_value=raw_id,
-                confidence=self._average_token_confidence(matched_id_tokens),
-                page_number=1,
-                bounding_box=self._union_token_boxes(matched_id_tokens)
-            ))
-        else:
-            fields.append(ExtractedFieldData(field_name="id_number", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 2. English Full Name
-        en_stop_words = {"name", "nationality", "sex", "card", "identity", "united", "arab", "emirates", "federal", "authority", "citizenship", "date", "birth", "dob", "expiry", "signature", "holder", "resident", "citizen"}
-        matched_en_name_tokens: List[Dict[str, Any]] = []
-
-        name_labels = [t for t in tokens if t["text"].lower().strip(":") == "name" or t["text"].lower().startswith("name:")]
-        if name_labels:
-            lbl = name_labels[0]
-            right_tokens = [
-                t for t in tokens
-                if abs(t["center_y"] - lbl["center_y"]) < 0.035
-                and t["left"] >= lbl["right"] - 0.02
-                and t["text"].lower().strip(":") not in en_stop_words
-                and re.match(r"^[A-Za-z\'-]+$", t["text"].strip(":"))
-            ]
-            if right_tokens:
-                matched_en_name_tokens = right_tokens
-            else:
-                below_tokens = [
-                    t for t in tokens
-                    if 0 < t["top"] - lbl["bottom"] < 0.06
-                    and t["text"].lower().strip(":") not in en_stop_words
-                    and re.match(r"^[A-Za-z\'-]+$", t["text"].strip(":"))
-                ]
-                if below_tokens:
-                    matched_en_name_tokens = below_tokens
-
-        if not matched_en_name_tokens:
-            for i in range(len(tokens)):
-                candidate_seq = []
-                for j in range(i, min(i + 5, len(tokens))):
-                    if abs(tokens[j]["center_y"] - tokens[i]["center_y"]) > 0.035:
-                        break
-                    txt = tokens[j]["text"].strip(":")
-                    if txt.lower() not in en_stop_words and re.match(r"^[A-Z][a-zA-Z]{1,}$", txt):
-                        candidate_seq.append(tokens[j])
-                    else:
-                        break
-                if len(candidate_seq) >= 2:
-                    matched_en_name_tokens = candidate_seq
-                    break
-
-        if matched_en_name_tokens:
-            en_val = " ".join(t["text"].strip(":") for t in matched_en_name_tokens).strip()
-            en_box = self._union_token_boxes(matched_en_name_tokens)
-            en_conf = self._average_token_confidence(matched_en_name_tokens)
-            fields.append(ExtractedFieldData(field_name="full_name_en", value=en_val, raw_value=en_val, confidence=en_conf, page_number=1, bounding_box=en_box))
-            fields.append(ExtractedFieldData(field_name="name_en", value=en_val, raw_value=en_val, confidence=en_conf, page_number=1, bounding_box=en_box))
-        else:
-            fields.append(ExtractedFieldData(field_name="full_name_en", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-            fields.append(ExtractedFieldData(field_name="name_en", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 3. Arabic Full Name
-        ar_stop_words = {"الاسم", "اسم", "الجنسية", "الهوية", "بطاقة", "الميلاد", "تاريخ", "الانتهاء", "الجنس", "دولة", "الإمارات", "العربية", "المتحدة", "هيئة", "الاتحادية", "للهوية", "والجنسية"}
-        matched_ar_name_tokens: List[Dict[str, Any]] = []
-
-        ar_name_labels = [t for t in tokens if "الاسم" in t["text"]]
-        if ar_name_labels:
-            lbl = ar_name_labels[0]
-            same_line_ar = [
-                t for t in tokens
-                if abs(t["center_y"] - lbl["center_y"]) < 0.035
-                and t != lbl
-                and t["text"].strip(":") not in ar_stop_words
-                and re.match(r"^[\u0621-\u064A]+$", t["text"].strip(":"))
-            ]
-            if same_line_ar:
-                matched_ar_name_tokens = same_line_ar
-            else:
-                below_ar = [
-                    t for t in tokens
-                    if 0 < t["top"] - lbl["bottom"] < 0.06
-                    and t["text"].strip(":") not in ar_stop_words
-                    and re.match(r"^[\u0621-\u064A]+$", t["text"].strip(":"))
-                ]
-                if below_ar:
-                    matched_ar_name_tokens = below_ar
-
-        if not matched_ar_name_tokens:
-            for i in range(len(tokens)):
-                candidate_seq = []
-                for j in range(i, min(i + 5, len(tokens))):
-                    if abs(tokens[j]["center_y"] - tokens[i]["center_y"]) > 0.035:
-                        break
-                    txt = tokens[j]["text"].strip(":")
-                    if txt not in ar_stop_words and re.match(r"^[\u0621-\u064A]{2,}$", txt):
-                        candidate_seq.append(tokens[j])
-                    else:
-                        break
-                if len(candidate_seq) >= 2:
-                    matched_ar_name_tokens = candidate_seq
-                    break
-
-        if matched_ar_name_tokens:
-            ar_val = " ".join(t["text"].strip(":") for t in matched_ar_name_tokens).strip()
-            ar_box = self._union_token_boxes(matched_ar_name_tokens)
-            ar_conf = self._average_token_confidence(matched_ar_name_tokens)
-            fields.append(ExtractedFieldData(field_name="full_name_ar", value=ar_val, raw_value=ar_val, confidence=ar_conf, page_number=1, bounding_box=ar_box))
-            fields.append(ExtractedFieldData(field_name="name_ar", value=ar_val, raw_value=ar_val, confidence=ar_conf, page_number=1, bounding_box=ar_box))
-        else:
-            fields.append(ExtractedFieldData(field_name="full_name_ar", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-            fields.append(ExtractedFieldData(field_name="name_ar", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 4. Nationality (Both English and Arabic: nationality_en, nationality_ar)
-        # Stricter: Only from explicit proximity to nationality label, never random tokens
-        matched_en_nat_tokens: List[Dict[str, Any]] = []
-        matched_ar_nat_tokens: List[Dict[str, Any]] = []
-
-        nat_en_labels = [t for t in tokens if "nationality" in t["text"].lower()]
-        if nat_en_labels:
-            lbl = nat_en_labels[0]
-            cand = [
-                t for t in tokens
-                if (abs(t["center_y"] - lbl["center_y"]) < 0.035 and t["left"] >= lbl["right"] - 0.02)
-                or (0 < t["top"] - lbl["bottom"] < 0.06 and abs(t["center_x"] - lbl["center_x"]) < 0.25)
-            ]
-            valid_cand = [c for c in cand if c["text"].lower().strip(":") not in {"date", "birth", "dob", "sex", "expiry"} and re.match(r"^[A-Za-z]+$", c["text"].strip(":"))]
-            if valid_cand:
-                matched_en_nat_tokens = valid_cand
-
-        nat_ar_labels = [t for t in tokens if "الجنسية" in t["text"]]
-        if nat_ar_labels:
-            lbl = nat_ar_labels[0]
-            cand = [
-                t for t in tokens
-                if (abs(t["center_y"] - lbl["center_y"]) < 0.035 and t != lbl)
-                or (0 < t["top"] - lbl["bottom"] < 0.06 and abs(t["center_x"] - lbl["center_x"]) < 0.25)
-            ]
-            valid_cand = [c for c in cand if c["text"].strip(":") not in ar_stop_words and re.match(r"^[\u0621-\u064A]+$", c["text"].strip(":"))]
-            if valid_cand:
-                matched_ar_nat_tokens = valid_cand
-
-        # English nationality
-        if matched_en_nat_tokens:
-            nat_en_val = " ".join(t["text"].strip(":") for t in matched_en_nat_tokens).strip()
-            conf = self._average_token_confidence(matched_en_nat_tokens)
-            box = self._union_token_boxes(matched_en_nat_tokens)
-            fields.append(ExtractedFieldData(field_name="nationality_en", value=nat_en_val, raw_value=nat_en_val, confidence=conf, page_number=1, bounding_box=box))
-            fields.append(ExtractedFieldData(field_name="nationality", value=nat_en_val, raw_value=nat_en_val, confidence=conf, page_number=1, bounding_box=box))
-        else:
-            fields.append(ExtractedFieldData(field_name="nationality_en", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-            fields.append(ExtractedFieldData(field_name="nationality", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # Arabic nationality
-        if matched_ar_nat_tokens:
-            nat_ar_val = " ".join(t["text"].strip(":") for t in matched_ar_nat_tokens).strip()
-            conf = self._average_token_confidence(matched_ar_nat_tokens)
-            box = self._union_token_boxes(matched_ar_nat_tokens)
-            fields.append(ExtractedFieldData(field_name="nationality_ar", value=nat_ar_val, raw_value=nat_ar_val, confidence=conf, page_number=1, bounding_box=box))
-        else:
-            fields.append(ExtractedFieldData(field_name="nationality_ar", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 5. Date of Birth
-        matched_dob_tokens: List[Dict[str, Any]] = []
-        dob_labels = [t for t in tokens if any(k in t["text"].lower() for k in ["dob", "birth", "الميلاد"])]
-        if dob_labels:
-            lbl = dob_labels[0]
-            cand = [
-                t for t in tokens
-                if (abs(t["center_y"] - lbl["center_y"]) < 0.035 and t["left"] >= lbl["right"] - 0.02)
-                or (0 < t["top"] - lbl["bottom"] < 0.06 and abs(t["center_x"] - lbl["center_x"]) < 0.25)
-            ]
-            for c in cand:
-                norm_c = normalize_arabic_digits(c["text"])
-                if re.search(r"\d{1,4}[\/\.\-]\d{1,2}[\/\.\-]\d{1,4}", norm_c):
-                    matched_dob_tokens = [c]
-                    break
-
-        if matched_dob_tokens:
-            raw_dob = matched_dob_tokens[0]["text"]
-            dob_val = parse_date_string(normalize_arabic_digits(raw_dob)) or raw_dob
-            fields.append(ExtractedFieldData(
-                field_name="date_of_birth",
-                value=dob_val,
-                raw_value=raw_dob,
-                confidence=self._average_token_confidence(matched_dob_tokens),
-                page_number=1,
-                bounding_box=self._union_token_boxes(matched_dob_tokens)
-            ))
-        else:
-            fields.append(ExtractedFieldData(field_name="date_of_birth", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 6. Expiry Date
-        matched_exp_tokens: List[Dict[str, Any]] = []
-        exp_labels = [t for t in tokens if any(k in t["text"].lower() for k in ["expiry", "الانتهاء"])]
-        if exp_labels:
-            lbl = exp_labels[0]
-            cand = [
-                t for t in tokens
-                if (abs(t["center_y"] - lbl["center_y"]) < 0.035 and t["left"] >= lbl["right"] - 0.02)
-                or (0 < t["top"] - lbl["bottom"] < 0.06 and abs(t["center_x"] - lbl["center_x"]) < 0.25)
-            ]
-            for c in cand:
-                norm_c = normalize_arabic_digits(c["text"])
-                if re.search(r"\d{1,4}[\/\.\-]\d{1,2}[\/\.\-]\d{1,4}", norm_c):
-                    matched_exp_tokens = [c]
-                    break
-
-        if matched_exp_tokens:
-            raw_exp = matched_exp_tokens[0]["text"]
-            exp_val = parse_date_string(normalize_arabic_digits(raw_exp)) or raw_exp
-            fields.append(ExtractedFieldData(
-                field_name="expiry_date",
-                value=exp_val,
-                raw_value=raw_exp,
-                confidence=self._average_token_confidence(matched_exp_tokens),
-                page_number=1,
-                bounding_box=self._union_token_boxes(matched_exp_tokens)
-            ))
-        else:
-            fields.append(ExtractedFieldData(field_name="expiry_date", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        # 7. Sex (M / F) - strictly next to sex label, no random tokens
-        matched_sex_tokens: List[Dict[str, Any]] = []
-        sex_labels = [t for t in tokens if any(k in t["text"].lower() for k in ["sex", "الجنس"])]
-        if sex_labels:
-            lbl = sex_labels[0]
-            cand = [
-                t for t in tokens
-                if (abs(t["center_y"] - lbl["center_y"]) < 0.035 and t["left"] >= lbl["right"] - 0.02)
-                or (0 < t["top"] - lbl["bottom"] < 0.06 and abs(t["center_x"] - lbl["center_x"]) < 0.20)
-            ]
-            for c in cand:
-                c_clean = c["text"].upper().strip(":")
-                if c_clean in ["M", "F", "ذكر", "أنثى"]:
-                    matched_sex_tokens = [c]
-                    break
-
-        if matched_sex_tokens:
-            raw_sex = matched_sex_tokens[0]["text"].upper().strip(":")
-            sex_val = "M" if raw_sex in ["M", "ذكر"] else "F"
-            fields.append(ExtractedFieldData(
-                field_name="sex",
-                value=sex_val,
-                raw_value=raw_sex,
-                confidence=self._average_token_confidence(matched_sex_tokens),
-                page_number=1,
-                bounding_box=self._union_token_boxes(matched_sex_tokens)
-            ))
-        else:
-            fields.append(ExtractedFieldData(field_name="sex", value=None, raw_value=None, confidence=0.0, page_number=1, bounding_box=None))
-
-        return fields
-
-    def _parse_schema_driven_fields(
-        self,
-        schema: Dict[str, Any],
-        tokens: List[Dict[str, Any]],
-        full_text: str
-    ) -> List[ExtractedFieldData]:
-        """
-        Extracts structured fields driven by document type schema definition.
-        Enforces stricter whole-word label matching (3+ chars whole words).
-        Uses spatial proximity layout to associate labels with values.
-        """
-        fields: List[ExtractedFieldData] = []
-        schema_fields = schema.get("fields", []) if isinstance(schema, dict) else []
-        GENERIC_WORDS = {"amount", "number", "date", "name", "total", "code", "type", "id", "no", "num"}
-        used_label_indices: set = set()
-
-        for sf in schema_fields:
-            if isinstance(sf, dict):
-                f_key = sf.get("key") or sf.get("name", "field")
-                name_en = sf.get("name_en", "")
-                name_ar = sf.get("name_ar", "")
-                data_type = sf.get("data_type", "string")
-            else:
-                f_key = getattr(sf, "key", "field")
-                name_en = getattr(sf, "name_en", "")
-                name_ar = getattr(sf, "name_ar", "")
-                data_type = getattr(sf, "data_type", "string")
-
-            # Collect label search terms (require multi-word or non-generic word)
-            raw_phrases = [t.lower().strip() for t in [f_key.replace("_", " "), name_en, name_ar] if t and len(t.strip()) >= 3]
-            valid_terms = []
-            for phrase in raw_phrases:
-                words = phrase.split()
-                if len(words) > 1:
-                    valid_terms.append(phrase)
-                elif len(words) == 1 and words[0] not in GENERIC_WORDS and len(words[0]) >= 3:
-                    valid_terms.append(words[0])
-
-            matched_label_idx: Optional[int] = None
-            # Find candidate label token by checking multi-word phrase match
-            for i, t in enumerate(tokens):
-                if i in used_label_indices:
-                    continue
-                t_lower = t["text"].lower().strip(":")
-                # Check single token contains full term
-                found = False
-                for term in valid_terms:
-                    if term in t_lower:
-                        matched_label_idx = i
-                        found = True
-                        break
-                    # Also check 2-word phrase across adjacent tokens on same line
-                    term_words = term.split()
-                    if len(term_words) >= 2 and i + 1 < len(tokens) and (i + 1) not in used_label_indices:
-                        t_next = tokens[i + 1]
-                        if abs(t["center_y"] - t_next["center_y"]) < 0.03:
-                            combined_2 = f"{t_lower} {t_next['text'].lower().strip(':')}"
-                            if term in combined_2:
-                                matched_label_idx = i
-                                used_label_indices.add(i + 1)
-                                found = True
-                                break
-                if found:
-                    used_label_indices.add(i)
-                    break
-
-            matched_value_tokens: List[Dict[str, Any]] = []
-            if matched_label_idx is not None:
-                lbl = tokens[matched_label_idx]
-                # Look for value tokens horizontally to the right
-                cand_right = [
-                    t for idx, t in enumerate(tokens)
-                    if idx not in used_label_indices
-                    and abs(t["center_y"] - lbl["center_y"]) < 0.035
-                    and t["left"] >= lbl["right"] - 0.02
-                ]
-                if cand_right:
-                    matched_value_tokens = cand_right[:8]
-                else:
-                    # Look for value tokens on the line directly below
-                    cand_below = [
-                        t for idx, t in enumerate(tokens)
-                        if idx not in used_label_indices
-                        and 0.005 < t["top"] - lbl["bottom"] < 0.06
-                        and abs(t["center_x"] - lbl["center_x"]) < 0.35
-                    ]
-                    if cand_below:
-                        matched_value_tokens = cand_below[:8]
-
-            if matched_value_tokens:
-                raw_val = " ".join(t["text"].strip(":") for t in matched_value_tokens).strip()
-                val = raw_val
-
-                if data_type == "date":
-                    val = parse_date_string(normalize_arabic_digits(raw_val)) or raw_val
-                elif data_type == "number":
-                    cleaned = re.sub(r"[^\d\.\,]", "", normalize_arabic_digits(raw_val))
-                    val = cleaned.replace(",", "") if cleaned else raw_val
-
-                fields.append(ExtractedFieldData(
-                    field_name=f_key,
-                    value=val if val else None,
-                    raw_value=raw_val if raw_val else None,
-                    confidence=self._average_token_confidence(matched_value_tokens),
-                    page_number=matched_value_tokens[0].get("page_number", 1),
-                    bounding_box=self._union_token_boxes(matched_value_tokens)
-                ))
-            else:
-                fields.append(ExtractedFieldData(
-                    field_name=f_key,
-                    value=None,
-                    raw_value=None,
-                    confidence=0.0,
-                    page_number=1,
-                    bounding_box=None
-                ))
-
-        return fields

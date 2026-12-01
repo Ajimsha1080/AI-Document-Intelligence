@@ -1,5 +1,4 @@
 import hmac
-import os
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,9 +10,11 @@ from app.core.rbac import Permission
 from app.core.security import hash_password
 from app.models.tenant import Tenant
 from app.models.user import User
-from app.schemas.tenant import TenantCreate, TenantUpdate, TenantResponse
+from app.schemas.tenant import TenantCreate, TenantUpdate, TenantResponse, WebhookTestRequest
 from app.schemas.user import UserCreate
 from app.services.audit_service import log_audit_event
+from app.services.document_type_service import ensure_default_document_types
+from app.services.webhook_service import dispatch_document_approved_webhook
 from app.api.deps import require_permission, AuthenticatedActor
 
 router = APIRouter(prefix="/tenants", tags=["Tenants"])
@@ -27,8 +28,10 @@ async def onboard_tenant(
     db: AsyncSession = Depends(get_db)
 ):
     """Initial tenant setup endpoint creating the tenant and primary administrator. Requires platform admin key."""
-    expected_key = os.environ.get("PLATFORM_ADMIN_API_KEY") or settings.PLATFORM_ADMIN_API_KEY
-    if not expected_key or not x_platform_admin_key or not hmac.compare_digest(x_platform_admin_key, expected_key):
+    expected_key = settings.PLATFORM_ADMIN_API_KEY
+    if not expected_key or not x_platform_admin_key or not hmac.compare_digest(
+        x_platform_admin_key.encode("utf-8"), expected_key.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Invalid or missing X-Platform-Admin-Key header"
@@ -66,6 +69,7 @@ async def onboard_tenant(
     )
     db.add(user)
     await db.flush()
+    await ensure_default_document_types(db, tenant.id)
 
     client_ip = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")
@@ -115,9 +119,6 @@ async def update_current_tenant_settings(
     if payload.name is not None and payload.name != tenant.name:
         diff["name"] = {"old": tenant.name, "new": payload.name}
         tenant.name = payload.name
-    if payload.tier is not None and payload.tier != tenant.tier:
-        diff["tier"] = {"old": tenant.tier, "new": payload.tier}
-        tenant.tier = payload.tier
     if payload.retention_days is not None and payload.retention_days != tenant.retention_days:
         diff["retention_days"] = {"old": tenant.retention_days, "new": payload.retention_days}
         tenant.retention_days = payload.retention_days
@@ -126,7 +127,7 @@ async def update_current_tenant_settings(
         tenant.pii_masking_default = payload.pii_masking_default
     if payload.webhook_url is not None and payload.webhook_url != tenant.webhook_url:
         diff["webhook_url"] = {"old": tenant.webhook_url, "new": payload.webhook_url}
-        tenant.webhook_url = payload.webhook_url
+        tenant.webhook_url = payload.webhook_url or None
 
     client_ip = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")
@@ -151,26 +152,30 @@ async def update_current_tenant_settings(
 
 @router.post("/test-webhook")
 async def test_webhook_dispatch(
-    payload: Optional[dict] = None,
+    payload: WebhookTestRequest,
+    request: Request,
     actor: AuthenticatedActor = Depends(require_permission(Permission.TENANT_MANAGE)),
     db: AsyncSession = Depends(get_db)
 ):
-    """Evaluates webhook dispatch configuration with sovereign signing."""
-    url = (payload or {}).get("url")
-    secret = (payload or {}).get("secret")
-    from app.services.webhook_service import dispatch_document_approved_webhook
+    """Sends a signed test event to an allowlisted webhook, or explains why it cannot be sent."""
     meta = await dispatch_document_approved_webhook(
         tenant_id=actor.tenant_id,
         document_id="00000000-test-webhook-check",
         document_data={"test": True, "event": "test.ping"},
-        webhook_url=url,
-        secret=secret
+        webhook_url=payload.url,
     )
+    await log_audit_event(
+        db=db, tenant_id=actor.tenant_id, actor_id=actor.id, actor_email=actor.email, actor_role=actor.role,
+        action="WEBHOOK_TEST", entity_type="tenant", entity_id=actor.tenant_id,
+        ip_address=request.client.host if request.client else "unknown",
+        user_agent=request.headers.get("user-agent", "unknown"),
+        details={"dispatched": meta["dispatched"], "reason": meta["reason"]},
+    )
+    await db.commit()
     return {
         "status": "evaluated",
-        "dispatched": meta.get("dispatched", False),
-        "reason": meta.get("reason", "no_webhook_endpoint_configured"),
-        "signature": meta.get("signature"),
-        "timestamp": meta.get("timestamp"),
-        "target_url": meta.get("target_url")
+        "dispatched": meta["dispatched"],
+        "reason": meta["reason"],
+        "timestamp": meta["timestamp"],
+        "target_url": meta["target_url"],
     }

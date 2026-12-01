@@ -21,6 +21,10 @@ export function CommandCenterScreen() {
     inboxTypeFilter,
     setInboxTypeFilter,
     auditLogs,
+    stats,
+    documentsLoaded,
+    isUploadModalOpen,
+    isCommandPaletteOpen,
   } = useApp();
 
   const [detailedSelectedDoc, setDetailedSelectedDoc] = useState<DocumentItem | null>(null);
@@ -43,26 +47,24 @@ export function CommandCenterScreen() {
     return () => {
       isMounted = false;
     };
-  }, [selectedDocSummary?.id]);
+  }, [selectedDocSummary?.id, selectedDocSummary?.status, selectedDocSummary?.processedAt]);
 
-  const totalCount = documents.length;
-  const needsReviewDocs = documents.filter((d) => d.status === "needs_review");
-  const approvedDocs = documents.filter((d) => d.status === "approved");
-  const processingDocs = documents.filter((d) => d.status === "processing" || d.status === "queued");
-  const rejectedDocs = documents.filter((d) => d.status === "rejected" || d.status === "failed");
-
-  const straightThroughRate = totalCount > 0 ? Math.round((approvedDocs.length / totalCount) * 100) : 0;
+  const countOf = (...keys: DocumentStatus[]) =>
+    stats
+      ? keys.reduce((sum, k) => sum + (stats.by_status[k] || 0), 0)
+      : documents.filter((d) => keys.includes(d.status)).length;
+  const totalCount = stats?.total ?? documents.length;
+  const needsReviewCount = countOf("needs_review");
+  const approvedCount = countOf("approved");
+  const processingCount = countOf("processing", "queued");
+  const rejectedCount = countOf("rejected");
+  const failedCount = countOf("failed");
+  const straightThrough = stats?.straight_through_rate == null ? "–" : `${Math.round(stats.straight_through_rate * 100)}%`;
+  const p95 = stats?.p95_processing_ms == null ? "–" : `${(stats.p95_processing_ms / 1000).toFixed(1)}s`;
 
   const filteredDocuments = documents.filter((d) => {
-    if (inboxTypeFilter && d.documentType !== inboxTypeFilter) {
-      if (!(inboxTypeFilter === "commercial_invoice" && d.documentType === "uae_trade_license")) {
-        return false;
-      }
-    }
+    if (inboxTypeFilter && d.documentType !== inboxTypeFilter) return false;
     if (inboxFilter === "all") return true;
-    if (inboxFilter === "rejected" || inboxFilter === "failed") {
-      return d.status === "rejected" || d.status === "failed";
-    }
     if (inboxFilter === "processing") {
       return d.status === "processing" || d.status === "queued";
     }
@@ -90,6 +92,12 @@ export function CommandCenterScreen() {
           text: language === "ar" ? "قيد المعالجة" : "Processing",
           chip: "text-blue-700 bg-blue-50 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800",
         };
+      case "failed":
+        return {
+          dot: "bg-rose-500",
+          text: language === "ar" ? "فشلت المعالجة" : "Failed",
+          chip: "text-rose-700 bg-rose-50 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800",
+        };
       default:
         return {
           dot: "bg-rose-500",
@@ -111,7 +119,10 @@ export function CommandCenterScreen() {
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
       }
-      if (filteredDocuments.length === 0) return;
+      if (filteredDocuments.length === 0 || isUploadModalOpen || isCommandPaletteOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      // Enter on a focused button must press that button
+      if (e.key === "Enter" && target?.closest("button, a, [role=menu]")) return;
 
       const idx = filteredDocuments.findIndex((d) => d.id === selectedDoc?.id);
       if (e.key === "j" || e.key === "J") {
@@ -129,7 +140,7 @@ export function CommandCenterScreen() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filteredDocuments, selectedDoc?.id, setSelectedDocumentId, handleOpenReview]);
+  }, [filteredDocuments, selectedDoc?.id, setSelectedDocumentId, handleOpenReview, isUploadModalOpen, isCommandPaletteOpen]);
 
   const handleDelete = async (docId: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -144,59 +155,22 @@ export function CommandCenterScreen() {
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Top Banner / Metrics Cards (Matching v2/Command.dc.html) */}
-      <section className="grid grid-cols-2 md:grid-cols-4 border border-zinc-200 dark:border-zinc-800 rounded-2xl bg-white dark:bg-zinc-900 divide-x divide-y md:divide-y-0 divide-zinc-200 dark:divide-zinc-800 shadow-xs overflow-hidden">
-        <div className="p-5 sm:p-6 flex flex-col gap-2">
-          <span className="text-xs sm:text-sm text-zinc-500 font-semibold uppercase tracking-wider">Total Ingested</span>
-          <div className="flex items-baseline justify-between">
-            <span className="text-3xl sm:text-4xl font-extrabold tracking-tight text-zinc-900 dark:text-zinc-50">{totalCount}</span>
-            <div className="flex items-end gap-1.5 h-6" aria-hidden="true">
-              {[40, 65, 45, 80, 95, 60, 85].map((h, i) => (
-                <span key={i} className="w-1.5 bg-zinc-900/80 dark:bg-zinc-100/80 rounded-t" style={{ height: `${h}%` }} />
-              ))}
-            </div>
-          </div>
-          <span className="text-xs text-zinc-400 font-medium">All tenant documents</span>
-        </div>
-
-        <div className="p-5 sm:p-6 flex flex-col gap-2">
-          <span className="text-xs sm:text-sm text-zinc-500 font-semibold uppercase tracking-wider">Needs Review</span>
-          <div className="flex items-baseline justify-between">
-            <span className="text-3xl sm:text-4xl font-extrabold tracking-tight text-amber-600 dark:text-amber-400">
-              {needsReviewDocs.length}
+      {/* Measured metrics */}
+      <section className="grid grid-cols-2 md:grid-cols-4 border border-zinc-200 dark:border-zinc-800 rounded-2xl bg-white dark:bg-zinc-900 divide-x divide-y md:divide-y-0 rtl:divide-x-reverse divide-zinc-200 dark:divide-zinc-800 shadow-xs overflow-hidden">
+        {[
+          { label: language === "ar" ? "إجمالي المستندات" : "Total documents", value: totalCount, note: language === "ar" ? "كل المستندات" : "All tenant documents" },
+          { label: language === "ar" ? "بحاجة للمراجعة" : "Needs review", value: needsReviewCount, note: language === "ar" ? "بانتظار مراجع" : "Awaiting human review", amber: true },
+          { label: language === "ar" ? "اعتماد تلقائي" : "Straight-through", value: straightThrough, note: stats ? (language === "ar" ? `${stats.auto_approved} من ${stats.processed} بدون تدخل` : `${stats.auto_approved} of ${stats.processed} approved with no review`) : "" },
+          { label: language === "ar" ? "زمن المعالجة P95" : "Processing time P95", value: p95, note: language === "ar" ? "مقاس على هذا الخادم" : "Measured on this server" },
+        ].map((m) => (
+          <div key={m.label} className="p-5 sm:p-6 flex flex-col gap-2">
+            <span className="text-xs sm:text-sm text-zinc-500 font-semibold">{m.label}</span>
+            <span className={`text-3xl sm:text-4xl font-extrabold tracking-tight ${m.amber ? "text-amber-600 dark:text-amber-400" : "text-zinc-900 dark:text-zinc-50"}`}>
+              {m.value}
             </span>
-            <div className="flex items-end gap-1.5 h-6" aria-hidden="true">
-              {[80, 50, 90, 70, 60, 85, 90].map((h, i) => (
-                <span key={i} className="w-1.5 bg-amber-500/80 rounded-t" style={{ height: `${h}%` }} />
-              ))}
-            </div>
+            <span className="text-xs text-zinc-400 font-medium">{m.note}</span>
           </div>
-          <span className="text-xs text-zinc-400 font-medium">Awaiting human review</span>
-        </div>
-
-        <div className="p-5 sm:p-6 flex flex-col gap-2">
-          <span className="text-xs sm:text-sm text-zinc-500 font-semibold uppercase tracking-wider">Straight-Through</span>
-          <div className="flex items-baseline justify-between">
-            <span className="text-3xl sm:text-4xl font-extrabold tracking-tight text-zinc-900 dark:text-zinc-50">{straightThroughRate}%</span>
-            <div className="flex items-end gap-1.5 h-6" aria-hidden="true">
-              {[70, 75, 80, 85, 90, 88, 92].map((h, i) => (
-                <span key={i} className="w-1.5 bg-zinc-900/80 dark:bg-zinc-100/80 rounded-t" style={{ height: `${h}%` }} />
-              ))}
-            </div>
-          </div>
-          <span className="text-xs text-zinc-400 font-medium">Zero touch auto-approved</span>
-        </div>
-
-        <div className="p-5 sm:p-6 flex flex-col gap-2">
-          <span className="text-xs sm:text-sm text-zinc-500 font-semibold uppercase tracking-wider">Avg Processing P95</span>
-          <div className="flex items-baseline justify-between">
-            <span className="text-3xl sm:text-4xl font-extrabold tracking-tight text-zinc-900 dark:text-zinc-50">1.8s</span>
-            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800 px-2.5 py-1 rounded-full">
-              In-Country
-            </span>
-          </div>
-          <span className="text-xs text-zinc-400 font-medium">Zero foreign egress</span>
-        </div>
+        ))}
       </section>
 
       {/* Main Workspace Split: Table + Side Sheet */}
@@ -208,16 +182,17 @@ export function CommandCenterScreen() {
             <div className="flex flex-wrap items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-xl text-sm font-medium">
               {[
                 { id: "all", label: "All", count: totalCount },
-                { id: "needs_review", label: "Needs Review", count: needsReviewDocs.length },
-                { id: "approved", label: "Approved", count: approvedDocs.length },
-                { id: "processing", label: "Processing", count: processingDocs.length },
-                { id: "rejected", label: "Rejected", count: rejectedDocs.length },
+                { id: "needs_review", label: "Needs Review", count: needsReviewCount },
+                { id: "approved", label: "Approved", count: approvedCount },
+                { id: "processing", label: "Processing", count: processingCount },
+                { id: "rejected", label: "Rejected", count: rejectedCount },
+                { id: "failed", label: "Failed", count: failedCount },
               ].map((t) => (
                 <button
                   key={t.id}
                   onClick={() => setInboxFilter(t.id as any)}
                   className={`px-3.5 py-2 rounded-lg transition flex items-center gap-2 cursor-pointer ${
-                    inboxFilter === t.id || (t.id === "rejected" && inboxFilter === "failed")
+                    inboxFilter === t.id
                       ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-50 shadow-xs font-semibold"
                       : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
                   }`}
@@ -263,13 +238,16 @@ export function CommandCenterScreen() {
                   {filteredDocuments.length === 0 ? (
                     <div className="p-16 text-center text-zinc-400 text-sm flex flex-col items-center gap-3">
                       <FileText className="w-10 h-10 text-zinc-300 dark:text-zinc-700" />
-                      <span className="font-medium text-base">No documents found in this status.</span>
-                      <button
-                        onClick={() => setIsUploadModalOpen(true)}
-                        className="mt-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:underline"
-                      >
-                        + Upload your first document
-                      </button>
+                      <span className="font-medium text-base">{documentsLoaded ? "No documents here." : "Loading documents..."}</span>
+                      {userRole !== "viewer" && documentsLoaded && (
+                        <button
+                          type="button"
+                          onClick={() => setIsUploadModalOpen(true)}
+                          className="mt-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:underline"
+                        >
+                          + Upload a document
+                        </button>
+                      )}
                     </div>
                   ) : (
                     filteredDocuments.map((doc) => {
@@ -380,12 +358,12 @@ export function CommandCenterScreen() {
                   {selectedDoc.validationErrors[0].messageEn}
                 </span>
               </div>
-            ) : (
+            ) : (selectedDoc.validationResults || []).length > 0 ? (
               <div className="p-3 rounded-lg bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 text-xs flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-                <span>All sovereign compliance and format rules passed.</span>
+                <span>All validation rules passed.</span>
               </div>
-            )}
+            ) : null}
 
             {/* Extracted Fields Summary */}
             <div className="flex flex-col border border-zinc-200 dark:border-zinc-800 rounded-lg overflow-hidden text-xs divide-y divide-zinc-100 dark:divide-zinc-800">
@@ -393,7 +371,7 @@ export function CommandCenterScreen() {
                 <div key={f.id} className="p-2.5 flex items-center justify-between gap-2">
                   <span className="text-zinc-500">{f.nameEn}</span>
                   <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate max-w-[140px]">
-                    {f.value || "null"}
+                    {f.value || "Not found"}
                   </span>
                 </div>
               ))}
@@ -411,7 +389,7 @@ export function CommandCenterScreen() {
                     return docLogs.map((l) => (
                       <div key={l.id} className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
-                          {l.timestamp ? new Date(l.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "--:--"}
+                          {l.timestamp ? new Date(l.timestamp).toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "--:--"}
                         </span>
                         <span className="truncate">{l.action.replace(/_/g, " ")}</span>
                       </div>
@@ -425,7 +403,7 @@ export function CommandCenterScreen() {
                             ? new Date(selectedDoc.uploadedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                             : "--:--"}
                         </span>
-                        <span>Ingested into sovereign boundary</span>
+                        <span>Uploaded</span>
                       </div>
                       <div className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
@@ -433,7 +411,7 @@ export function CommandCenterScreen() {
                             ? new Date(selectedDoc.processedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                             : "--:--"}
                         </span>
-                        <span>Status: {selectedDoc.status.replace("_", " ")}</span>
+                        <span>Status: {selectedDoc.status.replace(/_/g, " ")}</span>
                       </div>
                     </>
                   );

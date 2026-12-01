@@ -1,54 +1,13 @@
-import os
 import io
 import pytest
-import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select
 from PIL import Image
 
-from app.main import app
-from app.core.database import Base, get_db
 from app.core.config import settings
-from app.core.seed import seed_defaults
 from app.models.document import Document, ValidationResult, ExtractedField
 from app.models.document_chunk import DocumentChunk
 from app.models.audit import AuditLog
 from app.services.storage_service import storage_service
-
-
-@pytest_asyncio.fixture
-async def test_client(tmp_path, monkeypatch):
-    db_file = tmp_path / "test_docsmvp.db"
-    storage_dir = tmp_path / "storage"
-    storage_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(settings, "LOCAL_STORAGE_DIR", str(storage_dir))
-    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", None)
-
-    test_engine = create_async_engine(
-        f"sqlite+aiosqlite:///{db_file.as_posix()}",
-        connect_args={"check_same_thread": False},
-    )
-    TestSessionLocal = async_sessionmaker(
-        bind=test_engine, class_=AsyncSession, expire_on_commit=False, autocommit=False, autoflush=False
-    )
-
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    async with TestSessionLocal() as session:
-        await seed_defaults(session)
-
-    async def override_get_db():
-        async with TestSessionLocal() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override_get_db
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client, TestSessionLocal
-    app.dependency_overrides.clear()
-    await test_engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -56,10 +15,7 @@ async def test_auth_and_document_lifecycle(test_client):
     client, SessionLocal = test_client
 
     # 1. Login
-    login_res = await client.post(
-        "/api/v1/auth/login",
-        json={"email": settings.DEFAULT_ADMIN_EMAIL, "password": settings.DEFAULT_ADMIN_PASSWORD},
-    )
+    login_res = await client.post("/api/v1/auth/demo-login")
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -179,10 +135,7 @@ async def test_auth_and_document_lifecycle(test_client):
 async def test_multipage_pdf_and_schema_crud(test_client):
     client, SessionLocal = test_client
 
-    login_res = await client.post(
-        "/api/v1/auth/login",
-        json={"email": settings.DEFAULT_ADMIN_EMAIL, "password": settings.DEFAULT_ADMIN_PASSWORD},
-    )
+    login_res = await client.post("/api/v1/auth/demo-login")
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -311,10 +264,7 @@ async def test_all_document_formats_and_security(test_client):
 
     client, SessionLocal = test_client
 
-    login_res = await client.post(
-        "/api/v1/auth/login",
-        json={"email": settings.DEFAULT_ADMIN_EMAIL, "password": settings.DEFAULT_ADMIN_PASSWORD},
-    )
+    login_res = await client.post("/api/v1/auth/demo-login")
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -396,7 +346,8 @@ async def test_all_document_formats_and_security(test_client):
     # RAG query finds extracted text from DOCX without Tesseract
     r_rag = await client.post(
         "/api/v1/rag/query",
-        json={"query": "BrightForge Standard Policy 2026"},
+        # Not approved yet, so it is only searchable when asked for directly
+        json={"query": "BrightForge Standard Policy 2026", "document_id": uploaded_ids["policy.docx"]},
         headers=headers,
     )
     assert r_rag.status_code == 200

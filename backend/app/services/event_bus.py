@@ -1,10 +1,10 @@
 import asyncio
 import json
 import logging
-import time
+import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional, AsyncGenerator, Set
+from typing import Dict, Any, Optional, AsyncGenerator, Set, Tuple
 
 logger = logging.getLogger("event_bus")
 
@@ -15,11 +15,35 @@ class PipelineEventBus:
     Enforces strict tenant isolation: events never cross tenant boundaries.
     """
     def __init__(self):
-        # In-memory subscriber queues: tenant_id -> set of asyncio.Queue
-        self._tenant_subscribers: Dict[str, Set[asyncio.Queue]] = {}
-        self._doc_subscribers: Dict[str, Set[asyncio.Queue]] = {}
-        self._lock = asyncio.Lock()
+        # Subscribers keep their own loop: emitters may run in another thread (local worker)
+        self._tenant_subscribers: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+        self._doc_subscribers: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+        self._lock = threading.Lock()
         self._seen_event_ids: Set[str] = set()
+
+    @staticmethod
+    def _put(queue: asyncio.Queue, event: Dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+    def _mark_seen(self, event_id: str) -> None:
+        with self._lock:
+            if len(self._seen_event_ids) > 5000:
+                self._seen_event_ids.clear()
+            self._seen_event_ids.add(event_id)
+
+    def _fan_out(self, event: Dict[str, Any]) -> None:
+        tenant_id = event.get("tenant_id")
+        doc_key = f"{tenant_id}:{event.get('document_id')}"
+        with self._lock:
+            targets = list(self._tenant_subscribers.get(tenant_id, ())) + list(self._doc_subscribers.get(doc_key, ()))
+        for loop, queue in targets:
+            try:
+                loop.call_soon_threadsafe(self._put, queue, event)
+            except RuntimeError:
+                pass  # subscriber loop already closed
 
     async def feed_external_event(self, event: Dict[str, Any]):
         """
@@ -30,31 +54,9 @@ class PipelineEventBus:
         if event_id and event_id in self._seen_event_ids:
             return
         if event_id:
-            self._seen_event_ids.add(event_id)
-            if len(self._seen_event_ids) > 5000:
-                self._seen_event_ids.clear()
-
-        tenant_id = event.get("tenant_id")
-        document_id = event.get("document_id")
-        if not tenant_id:
-            return
-
-        async with self._lock:
-            if tenant_id in self._tenant_subscribers:
-                for q in list(self._tenant_subscribers[tenant_id]):
-                    try:
-                        q.put_nowait(event)
-                    except asyncio.QueueFull:
-                        pass
-
-            if document_id:
-                doc_key = f"{tenant_id}:{document_id}"
-                if doc_key in self._doc_subscribers:
-                    for q in list(self._doc_subscribers[doc_key]):
-                        try:
-                            q.put_nowait(event)
-                        except asyncio.QueueFull:
-                            pass
+            self._mark_seen(event_id)
+        if event.get("tenant_id"):
+            self._fan_out(event)
 
     async def emit_event(
         self,
@@ -82,7 +84,7 @@ class PipelineEventBus:
             "details": details or {},
             "timestamp": now_utc
         }
-        self._seen_event_ids.add(event["event_id"])
+        self._mark_seen(event["event_id"])
 
         # 1. Publish to Redis Pub/Sub if available
         try:
@@ -95,23 +97,7 @@ class PipelineEventBus:
             logger.debug(f"Redis publish skipped or failed: {e}")
 
         # 2. Fan-out to active in-memory SSE subscribers
-        async with self._lock:
-            # Tenant-level subscribers
-            if tenant_id in self._tenant_subscribers:
-                for q in list(self._tenant_subscribers[tenant_id]):
-                    try:
-                        q.put_nowait(event)
-                    except asyncio.QueueFull:
-                        pass
-
-            # Document-level subscribers
-            doc_key = f"{tenant_id}:{document_id}"
-            if doc_key in self._doc_subscribers:
-                for q in list(self._doc_subscribers[doc_key]):
-                    try:
-                        q.put_nowait(event)
-                    except asyncio.QueueFull:
-                        pass
+        self._fan_out(event)
 
         logger.info(f"[RealTimeEvent] tenant={tenant_id} doc={document_id} stage={stage} status={status} duration={stage_duration_ms}ms")
         return event
@@ -131,10 +117,11 @@ class PipelineEventBus:
     async def subscribe_tenant(self, tenant_id: str) -> AsyncGenerator[Dict[str, Any], None]:
         """Subscribes an authenticated client to real-time events strictly within their tenant."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-        async with self._lock:
+        subscriber = (asyncio.get_running_loop(), queue)
+        with self._lock:
             if tenant_id not in self._tenant_subscribers:
                 self._tenant_subscribers[tenant_id] = set()
-            self._tenant_subscribers[tenant_id].add(queue)
+            self._tenant_subscribers[tenant_id].add(subscriber)
 
         try:
             while True:
@@ -150,9 +137,9 @@ class PipelineEventBus:
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
         finally:
-            async with self._lock:
+            with self._lock:
                 if tenant_id in self._tenant_subscribers:
-                    self._tenant_subscribers[tenant_id].discard(queue)
+                    self._tenant_subscribers[tenant_id].discard(subscriber)
                     if not self._tenant_subscribers[tenant_id]:
                         del self._tenant_subscribers[tenant_id]
 
@@ -160,10 +147,11 @@ class PipelineEventBus:
         """Subscribes an authenticated client to real-time events for a specific document."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=50)
         doc_key = f"{tenant_id}:{document_id}"
-        async with self._lock:
+        subscriber = (asyncio.get_running_loop(), queue)
+        with self._lock:
             if doc_key not in self._doc_subscribers:
                 self._doc_subscribers[doc_key] = set()
-            self._doc_subscribers[doc_key].add(queue)
+            self._doc_subscribers[doc_key].add(subscriber)
 
         try:
             while True:
@@ -181,9 +169,9 @@ class PipelineEventBus:
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
         finally:
-            async with self._lock:
+            with self._lock:
                 if doc_key in self._doc_subscribers:
-                    self._doc_subscribers[doc_key].discard(queue)
+                    self._doc_subscribers[doc_key].discard(subscriber)
                     if not self._doc_subscribers[doc_key]:
                         del self._doc_subscribers[doc_key]
 

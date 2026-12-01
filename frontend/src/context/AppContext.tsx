@@ -9,9 +9,8 @@ import {
   AuditLogEntry,
   SystemUser,
   ApiKeyItem,
-  TableRowItem,
 } from "@/types";
-import { api } from "@/lib/api";
+import { api, DocumentStats } from "@/lib/api";
 import { DEFAULT_STANDARD_SCHEMAS } from "@/lib/defaultSchemas";
 
 export type ScreenId =
@@ -40,7 +39,6 @@ export interface TenantInfo {
   slug: string;
   tier: string;
   region: string;
-  sovereigntyNotice: string;
 }
 
 export interface ToastNotification {
@@ -78,22 +76,17 @@ interface AppContextType {
   selectedDocument: DocumentItem | undefined;
   activeFieldKey: string | null;
   piiMasked: boolean;
-  zoomLevel: number;
-  activePage: number;
   setSelectedDocumentId: (id: string) => void;
   setActiveFieldKey: (key: string | null) => void;
-  setZoomLevel: React.Dispatch<React.SetStateAction<number>>;
-  setActivePage: (page: number) => void;
-  togglePiiMasked: () => void;
-  addDocument: (doc: DocumentItem) => void;
+  togglePiiMasked: () => Promise<void>;
   refreshDocuments: () => Promise<void>;
   updateDocumentField: (docId: string, fieldKey: string, newValue: string) => Promise<void>;
-  updateTableRow: (docId: string, rowId: string, field: keyof TableRowItem, value: any) => void;
   approveDocument: (docId: string, force?: boolean, reason?: string) => Promise<void>;
-  rejectDocument: (docId: string) => Promise<void>;
+  rejectDocument: (docId: string, reason?: string) => Promise<void>;
   deleteDocument: (docId: string) => Promise<void>;
-  bulkApproveDocuments: (docIds: string[]) => void;
-  bulkDeleteDocuments: (docIds: string[]) => void;
+  reprocessDocument: (docId: string, docType?: string) => Promise<void>;
+  stats: DocumentStats | null;
+  documentsLoaded: boolean;
   inboxFilter: "all" | DocumentStatus;
   setInboxFilter: (status: "all" | DocumentStatus) => void;
   inboxTypeFilter: string | null;
@@ -109,24 +102,21 @@ interface AppContextType {
   // Audit State
   auditLogs: AuditLogEntry[];
   refreshAuditLogs: () => Promise<void>;
-  addAuditLog: (entry: Omit<AuditLogEntry, "id" | "timestamp">) => void;
 
   // Users & Settings State
   isAuthenticated: boolean;
-  setIsAuthenticated: (val: boolean) => void;
+  isStarting: boolean;
+  startDemo: () => Promise<void>;
   currentUser: SystemUser | null;
-  userRole: "admin" | "reviewer" | "viewer";
+  userRole: SystemUser["role"];
   logout: () => void;
   users: SystemUser[];
   refreshUsers: () => Promise<void>;
   apiKeys: ApiKeyItem[];
   refreshApiKeys: () => Promise<void>;
   retentionDays: number;
-  hardDeleteDerived: boolean;
   webhookUrl: string;
-  setRetentionDays: (days: number) => void;
   saveRetentionDays: (days: number) => Promise<void>;
-  setHardDeleteDerived: (val: boolean) => void;
   setWebhookUrl: (url: string) => void;
   testWebhook: (targetUrl?: string) => Promise<any>;
   runRetentionSweep: () => Promise<void>;
@@ -147,14 +137,15 @@ const defaultTenant: TenantInfo = {
   nameEn: "Organization Workspace",
   nameAr: "مساحة عمل المؤسسة",
   slug: "tenant",
-  tier: "Enterprise Tier 1",
-  region: "UAE Sovereign Zone",
-  sovereigntyNotice: "100% In-Country UAE Data Boundary Active",
+  tier: "Enterprise",
+  region: "UAE",
 };
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 let toastSeq = 1;
+
+const DEMO_EXITED = "sanad_demo_exited";
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [language, setLanguage] = useState<Language>("en");
@@ -171,10 +162,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [currentUser, setCurrentUser] = useState<SystemUser | null>(null);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string>("");
-  const [activeFieldKey, setActiveFieldKey] = useState<string | null>("date_of_birth");
+  const [activeFieldKey, setActiveFieldKey] = useState<string | null>(null);
   const [piiMasked, setPiiMasked] = useState<boolean>(true);
-  const [zoomLevel, setZoomLevel] = useState<number>(100);
-  const [activePage, setActivePage] = useState<number>(1);
+  const [stats, setStats] = useState<DocumentStats | null>(null);
+  const [documentsLoaded, setDocumentsLoaded] = useState<boolean>(false);
+  const [isStarting, setIsStarting] = useState<boolean>(true);
   const [inboxFilter, setInboxFilter] = useState<"all" | DocumentStatus>("all");
   const [inboxTypeFilter, setInboxTypeFilter] = useState<string | null>(null);
 
@@ -184,11 +176,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [users, setUsers] = useState<SystemUser[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKeyItem[]>([]);
   const [retentionDays, setRetentionDays] = useState<number>(365);
-  const [hardDeleteDerived, setHardDeleteDerived] = useState<boolean>(true);
   const [webhookUrl, setWebhookUrl] = useState<string>("");
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
 
-  const userRole: "admin" | "reviewer" | "viewer" = (currentUser?.role as any) || "viewer";
+  const userRole: SystemUser["role"] = currentUser?.role || "viewer";
 
   const showToast = useCallback((type: "success" | "error" | "info", messageEn: string, messageAr: string) => {
     const newToast: ToastNotification = {
@@ -200,24 +191,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => [newToast, ...prev.slice(0, 4)]);
   }, []);
 
-  const dismissToast = (id: string) => {
+  // Stable identity: toast timers restart when this changes
+  const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
-
-  const addAuditLog = (entry: Omit<AuditLogEntry, "id" | "timestamp">) => {
-    const newEntry: AuditLogEntry = {
-      ...entry,
-      id: `aud-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-    };
-    setAuditLogs((prev) => [newEntry, ...prev]);
-  };
+  }, []);
 
   const refreshDocuments = useCallback(async () => {
     try {
       if (!api.auth.getToken()) return;
-      const docs = await api.documents.list();
+      const [docs, totals] = await Promise.all([api.documents.list(), api.documents.stats().catch(() => null)]);
       setDocuments(docs || []);
+      setStats(totals);
+      setDocumentsLoaded(true);
       if (docs && docs.length > 0) {
         setSelectedDocumentId((prev) => {
           if (docs.some((d) => d.id === prev)) return prev;
@@ -294,69 +279,63 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (me) {
         setCurrentUser({
           id: me.id,
-          name: me.name || me.email?.split("@")[0] || "User",
+          name: me.full_name || me.email?.split("@")[0] || "User",
           email: me.email,
           role: me.role || "viewer",
           status: "active",
-          lastLogin: "Active now",
         });
       }
     } catch {}
   }, []);
 
-  // Check authentication status on mount & listen for 401 unauthorized
-  useEffect(() => {
-    const token = api.auth.getToken();
-    if (token) {
-      setIsAuthenticated(true);
-      loadUserProfile();
-      refreshDocuments();
-      refreshAuditLogs();
-      refreshSchemas();
-      refreshUsers();
-      refreshApiKeys();
-      refreshTenantSettings();
-    } else {
-      const autoPref = typeof window !== "undefined" ? localStorage.getItem("sanad_auto_login") : null;
-      if (autoPref !== "false") {
-        api.auth.login("admin@alhilal-demo.ae", "AdminSecurePass2026!").then(() => {
-          setIsAuthenticated(true);
-          loadUserProfile();
-          refreshDocuments();
-          refreshAuditLogs();
-          refreshSchemas();
-          refreshUsers();
-          refreshApiKeys();
-          refreshTenantSettings();
-        }).catch(() => {
-          setIsAuthenticated(false);
-        });
-      } else {
-        setIsAuthenticated(false);
-      }
-    }
-
-    const handleUnauthorized = () => {
-      setIsAuthenticated(false);
-      setCurrentUser(null);
-      setDocuments([]);
-      setAuditLogs([]);
-      setUsers([]);
-      setApiKeys([]);
-    };
-    window.addEventListener("sanad:unauthorized", handleUnauthorized);
-    return () => window.removeEventListener("sanad:unauthorized", handleUnauthorized);
-  }, [loadUserProfile, refreshDocuments, refreshAuditLogs, refreshSchemas, refreshUsers, refreshApiKeys, refreshTenantSettings]);
-
-  const logout = useCallback(() => {
-    api.auth.logout();
+  const clearSession = useCallback(() => {
     setIsAuthenticated(false);
     setCurrentUser(null);
     setDocuments([]);
+    setStats(null);
+    setDocumentsLoaded(false);
     setAuditLogs([]);
     setUsers([]);
     setApiKeys([]);
+    setSelectedDocumentId("");
   }, []);
+
+  const startDemo = useCallback(async () => {
+    setIsStarting(true);
+    try {
+      sessionStorage.removeItem(DEMO_EXITED);
+      await api.auth.startDemo();
+      setIsAuthenticated(true);
+      await Promise.all([
+        loadUserProfile(),
+        refreshDocuments(),
+        refreshAuditLogs(),
+        refreshSchemas(),
+        refreshUsers(),
+        refreshApiKeys(),
+        refreshTenantSettings(),
+      ]);
+    } catch (err: any) {
+      clearSession();
+      showToast("error", err.message || "Could not start the demo", "تعذر بدء العرض التجريبي");
+    } finally {
+      setIsStarting(false);
+    }
+  }, [clearSession, loadUserProfile, refreshApiKeys, refreshAuditLogs, refreshDocuments, refreshSchemas, refreshTenantSettings, refreshUsers, showToast]);
+
+  // Open the demo automatically, unless the visitor left it in this tab
+  useEffect(() => {
+    window.addEventListener("sanad:unauthorized", clearSession);
+    if (sessionStorage.getItem(DEMO_EXITED)) setIsStarting(false);
+    else startDemo();
+    return () => window.removeEventListener("sanad:unauthorized", clearSession);
+  }, [clearSession, startDemo]);
+
+  const logout = useCallback(() => {
+    sessionStorage.setItem(DEMO_EXITED, "1");
+    api.auth.logout();
+    clearSession();
+  }, [clearSession]);
 
   // Sync document dir and lang attributes
   useEffect(() => {
@@ -390,56 +369,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSidebarCollapsed((prev) => !prev);
   };
 
-  // Subscribe to real-time events on mount
+  // Live updates, batched so a burst of pipeline stages causes one refresh
   useEffect(() => {
     if (!isAuthenticated) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const unsubscribe = api.documents.subscribeTenantEvents(() => {
-      refreshDocuments();
-      refreshAuditLogs();
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        refreshDocuments();
+        refreshAuditLogs();
+      }, 800);
     });
-
     return () => {
+      if (timer) clearTimeout(timer);
       unsubscribe();
     };
   }, [isAuthenticated, refreshDocuments, refreshAuditLogs]);
 
   const togglePiiMasked = async () => {
-    const nextVal = !piiMasked;
-    setPiiMasked(nextVal);
+    const next = !piiMasked;
     try {
-      await api.tenants.updateSettings({ pii_masking_default: nextVal });
+      await api.tenants.updateSettings({ pii_masking_default: next });
+      setPiiMasked(next);
       refreshAuditLogs();
-    } catch {}
-  };
-
-  const addDocument = (doc: DocumentItem) => {
-    setDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)]);
-    setSelectedDocumentId(doc.id);
-    refreshAuditLogs();
+    } catch (err: any) {
+      showToast("error", `Could not change the export default: ${err.message}`, "تعذر تغيير إعداد التصدير");
+    }
   };
 
   const updateDocumentField = async (docId: string, fieldKey: string, newValue: string) => {
-    setDocuments((prev) =>
-      prev.map((doc) => {
-        if (doc.id !== docId) return doc;
-        const updatedFields = doc.fields.map((f) => {
-          if (f.key !== fieldKey) return f;
-          return {
-            ...f,
-            value: newValue,
-            isCorrected: newValue !== f.originalValue,
-            confidence: 1.0,
-          };
-        });
-        const updatedErrors = doc.validationErrors.filter((e) => e.fieldKey !== fieldKey);
-        return {
-          ...doc,
-          fields: updatedFields,
-          validationErrors: updatedErrors,
-        };
-      })
-    );
-
     try {
       await api.documents.correctField(docId, fieldKey, newValue);
       await refreshDocuments();
@@ -450,45 +409,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("error", `Failed to save correction: ${err.message}`, "فشل حفظ التعديل على الخادم");
       throw err;
     }
-  };
-
-  const updateTableRow = (docId: string, rowId: string, field: keyof TableRowItem, value: any) => {
-    setDocuments((prev) =>
-      prev.map((doc) => {
-        if (doc.id !== docId || !doc.tableData) return doc;
-        const updatedTable = doc.tableData.map((row) => {
-          if (row.id !== rowId) return row;
-          const updated = { ...row, [field]: value };
-          if (field === "quantity" || field === "unitPriceAED") {
-            const raw = updated.quantity * updated.unitPriceAED;
-            updated.lineTotalAED = raw + raw * updated.vatRate;
-          }
-          return updated;
-        });
-
-        const sumLineTotals = updatedTable.reduce((acc, r) => acc + r.lineTotalAED, 0);
-        const updatedFields = doc.fields.map((f) => {
-          if (f.key === "total_amount") {
-            return {
-              ...f,
-              value: sumLineTotals.toFixed(2),
-              isCorrected: true,
-              confidence: 1.0,
-            };
-          }
-          return f;
-        });
-
-        return {
-          ...doc,
-          tableData: updatedTable,
-          fields: updatedFields,
-          status: "needs_review",
-        };
-      })
-    );
-
-    showToast("success", "Table row updated and total rebalanced!", "تم تحديث بند الجدول وإعادة موازنة المجموع!");
   };
 
   const approveDocument = async (docId: string, force = false, reason?: string) => {
@@ -507,9 +427,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const rejectDocument = async (docId: string) => {
+  const rejectDocument = async (docId: string, reason?: string) => {
     try {
-      await api.documents.reject(docId, "Rejected during human review");
+      await api.documents.reject(docId, reason || "Rejected during human review");
       await refreshDocuments();
       await refreshAuditLogs();
       showToast(
@@ -527,7 +447,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       await api.documents.delete(docId);
       setDocuments((prev) => prev.filter((doc) => doc.id !== docId));
-      await refreshAuditLogs();
+      await Promise.all([refreshDocuments(), refreshAuditLogs()]);
       showToast("info", "Document permanently deleted.", "تم حذف المستند نهائياً.");
     } catch (err: any) {
       showToast("error", `Failed to delete document: ${err.message}`, "فشل حذف المستند");
@@ -535,19 +455,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const bulkApproveDocuments = (docIds: string[]) => {
-    const approvable = documents.filter(
-      (d) => docIds.includes(d.id) && (d.status === "needs_review" || d.status === "approved")
-    );
-    if (approvable.length === 0) {
-      showToast("info", "Selected documents are still processing.", "المستندات المحددة قيد المعالجة حالياً");
-      return;
+  const reprocessDocument = async (docId: string, docType?: string) => {
+    try {
+      await api.documents.reprocess(docId, docType);
+      await refreshDocuments();
+      showToast("info", "Document queued for processing.", "تمت إعادة المستند إلى المعالجة.");
+    } catch (err: any) {
+      showToast("error", `Failed to reprocess: ${err.message}`, "فشلت إعادة المعالجة");
+      throw err;
     }
-    approvable.forEach((d) => approveDocument(d.id));
-  };
-
-  const bulkDeleteDocuments = (docIds: string[]) => {
-    docIds.forEach((id) => deleteDocument(id));
   };
 
   const addSchema = async (schema: DocumentTypeSchema) => {
@@ -614,7 +530,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await api.users.delete(id);
       await refreshUsers();
       await refreshAuditLogs();
-      showToast("info", "User deleted.", "تم حذف المستخدم.");
+      showToast("info", "User deactivated.", "تم إلغاء تفعيل المستخدم.");
     } catch (err: any) {
       showToast("error", `Failed to delete user: ${err.message}`, "فشل حذف المستخدم");
     }
@@ -646,9 +562,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const saveRetentionDays = async (days: number) => {
-    setRetentionDays(days);
     try {
       await api.tenants.updateSettings({ retention_days: days });
+      setRetentionDays(days);
       await refreshAuditLogs();
       showToast("success", `Retention set to ${days} days`, `تم تعيين مدة الاحتفاظ إلى ${days} يوماً`);
     } catch (err: any) {
@@ -690,7 +606,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const selectedDocument = documents.find((d) => d.id === selectedDocumentId) || documents[0];
+  const selectedDocument = documents.find((d) => d.id === selectedDocumentId);
 
   const t = (key: TranslationKey): string => {
     const translationObj = translations[key];
@@ -726,22 +642,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
         selectedDocument,
         activeFieldKey,
         piiMasked,
-        zoomLevel,
-        activePage,
         setSelectedDocumentId,
         setActiveFieldKey,
-        setZoomLevel,
-        setActivePage,
         togglePiiMasked,
-        addDocument,
         refreshDocuments,
         updateDocumentField,
-        updateTableRow,
         approveDocument,
         rejectDocument,
         deleteDocument,
-        bulkApproveDocuments,
-        bulkDeleteDocuments,
+        reprocessDocument,
+        stats,
+        documentsLoaded,
         inboxFilter,
         setInboxFilter,
         inboxTypeFilter,
@@ -755,10 +666,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         auditLogs,
         refreshAuditLogs,
-        addAuditLog,
 
         isAuthenticated,
-        setIsAuthenticated,
+        isStarting,
+        startDemo,
         currentUser,
         userRole,
         logout,
@@ -767,11 +678,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         apiKeys,
         refreshApiKeys,
         retentionDays,
-        hardDeleteDerived,
         webhookUrl,
-        setRetentionDays,
         saveRetentionDays,
-        setHardDeleteDerived,
         setWebhookUrl,
         testWebhook,
         runRetentionSweep,

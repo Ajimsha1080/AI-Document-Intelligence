@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect } from "react";
 import { useApp } from "@/context/AppContext";
-import { DocumentTypeSchema, SchemaFieldDefinition } from "@/types";
+import { DocumentTypeSchema, SchemaFieldDefinition, ValidationRuleDefinition } from "@/types";
+import { RULE_LABELS } from "@/lib/api";
 import { Plus, Trash2, Save, X } from "lucide-react";
 
 export function SchemasScreen() {
@@ -14,6 +15,9 @@ export function SchemasScreen() {
 
   // Local editing state for schema
   const [schemaFields, setSchemaFields] = useState<SchemaFieldDefinition[]>(currentSchema?.fields || []);
+  const [schemaRules, setSchemaRules] = useState<ValidationRuleDefinition[]>(currentSchema?.rules || []);
+  const [newRuleType, setNewRuleType] = useState<ValidationRuleDefinition["ruleType"]>("not_expired");
+  const [newRuleField, setNewRuleField] = useState("");
   const [newFieldKey, setNewFieldKey] = useState("");
   const [newFieldNameEn, setNewFieldNameEn] = useState("");
   const [newFieldNameAr, setNewFieldNameAr] = useState("");
@@ -34,20 +38,27 @@ export function SchemasScreen() {
       setSelectedSchemaId(currentSchema.id);
     }
     setSchemaFields(currentSchema.fields || []);
+    setSchemaRules(currentSchema.rules || []);
   }, [currentSchema, selectedSchemaId]);
 
   const handleSelectSchema = (s: DocumentTypeSchema) => {
     setSelectedSchemaId(s.id);
     setSchemaFields(s.fields || []);
+    setSchemaRules(s.rules || []);
   };
 
   const handleAddField = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newFieldKey.trim() || !newFieldNameEn.trim()) return;
 
+    const key = newFieldKey.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+    if (schemaFields.some((f) => f.key === key)) {
+      showToast("error", `Field '${key}' already exists.`, "الحقل موجود بالفعل");
+      return;
+    }
     const newField: SchemaFieldDefinition = {
       id: `field-${Date.now()}`,
-      key: newFieldKey.trim().toLowerCase().replace(/\s+/g, "_"),
+      key,
       nameEn: newFieldNameEn.trim(),
       nameAr: newFieldNameAr.trim() || newFieldNameEn.trim(),
       dataType: newFieldType,
@@ -63,6 +74,10 @@ export function SchemasScreen() {
   };
 
   const handleRemoveField = (fieldId: string) => {
+    if (schemaFields.length <= 1) {
+      showToast("error", "A document type needs at least one field.", "يلزم حقل واحد على الأقل");
+      return;
+    }
     setSchemaFields((prev) => prev.filter((f) => f.id !== fieldId));
   };
 
@@ -72,6 +87,7 @@ export function SchemasScreen() {
       const updated: DocumentTypeSchema = {
         ...currentSchema,
         fields: schemaFields,
+        rules: schemaRules,
       };
       await updateSchema(updated);
     } catch {
@@ -148,7 +164,7 @@ export function SchemasScreen() {
           Document Types & Extraction Schemas
         </h1>
         <p className="text-xs text-zinc-500">
-          Configure bilingual Arabic/English field definitions, minimum confidence thresholds, and sovereign validation rules.
+          Configure bilingual Arabic/English field definitions, minimum confidence and validation rules.
         </p>
       </div>
 
@@ -251,7 +267,7 @@ export function SchemasScreen() {
                   : "border-transparent text-zinc-400 hover:text-zinc-700"
               }`}
             >
-              Validation Rules ({(currentSchema?.rules || []).length})
+              Validation Rules ({schemaRules.length})
             </button>
           </div>
 
@@ -318,14 +334,14 @@ export function SchemasScreen() {
                     placeholder="field_key"
                     value={newFieldKey}
                     onChange={(e) => setNewFieldKey(e.target.value)}
-                    className="w-32 px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-hidden font-medium"
+                    className="w-32 px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-none font-medium"
                   />
                   <input
                     type="text"
                     placeholder="English Label"
                     value={newFieldNameEn}
                     onChange={(e) => setNewFieldNameEn(e.target.value)}
-                    className="flex-1 min-w-[140px] px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-hidden"
+                    className="flex-1 min-w-[140px] px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-none"
                   />
                   <input
                     type="text"
@@ -333,12 +349,12 @@ export function SchemasScreen() {
                     placeholder="الاسم بالعربية"
                     value={newFieldNameAr}
                     onChange={(e) => setNewFieldNameAr(e.target.value)}
-                    className="flex-1 min-w-[140px] px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-hidden"
+                    className="flex-1 min-w-[140px] px-2.5 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-none"
                   />
                   <select
                     value={newFieldType}
                     onChange={(e) => setNewFieldType(e.target.value)}
-                    className="w-24 px-2 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-hidden"
+                    className="w-24 px-2 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900 outline-none"
                   >
                     <option value="string">String</option>
                     <option value="date">Date</option>
@@ -357,20 +373,95 @@ export function SchemasScreen() {
             </div>
           ) : (
             /* Rules Tab */
-            <div className="p-5 divide-y divide-zinc-100 dark:divide-zinc-800/60 text-xs">
-              {(currentSchema?.rules || []).map((r) => (
-                <div key={r.id} className="py-3 flex items-center justify-between">
-                  <div className="flex flex-col gap-0.5">
-                    <span className="font-semibold text-zinc-900 dark:text-zinc-100">{r.nameEn}</span>
-                    <span className="text-[11px] font-medium text-zinc-400">
-                      Rule Type: {r.ruleType} · Target Field: {r.targetField}
-                    </span>
+            <div className="flex flex-col text-xs">
+              <div className="p-5 divide-y divide-zinc-100 dark:divide-zinc-800/60">
+                {currentSchema?.isStandard && (
+                  <p className="pb-3 text-[11px] text-zinc-500">The built-in checks of standard types always run.</p>
+                )}
+                {schemaRules.length === 0 && <p className="py-3 text-zinc-400">No additional rules.</p>}
+                {schemaRules.map((rule) => (
+                  <div key={rule.id} className="py-3 flex items-center justify-between gap-3">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100">{RULE_LABELS[rule.ruleType]?.en || rule.nameEn}</span>
+                      <span className="text-[11px] font-medium text-zinc-400">Field: {rule.targetField}</span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <label className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          disabled={userRole !== "admin"}
+                          onChange={(e) =>
+                            setSchemaRules((prev) => prev.map((x) => (x.id === rule.id ? { ...x, enabled: e.target.checked } : x)))
+                          }
+                        />
+                        <span>{rule.enabled ? "On" : "Off"}</span>
+                      </label>
+                      {userRole === "admin" && (
+                        <button
+                          type="button"
+                          aria-label="Remove rule"
+                          onClick={() => setSchemaRules((prev) => prev.filter((x) => x.id !== rule.id))}
+                          className="text-zinc-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-zinc-100 text-zinc-900 border border-zinc-300 dark:bg-zinc-800 dark:text-zinc-100 dark:border-zinc-700">
-                    Enforced
-                  </span>
-                </div>
-              ))}
+                ))}
+              </div>
+              {userRole === "admin" && (
+                <form
+                  className="p-3 bg-zinc-50 dark:bg-zinc-950/60 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newRuleField) return;
+                    setSchemaRules((prev) => [
+                      ...prev,
+                      {
+                        id: `rule-${Date.now()}`,
+                        nameEn: RULE_LABELS[newRuleType].en,
+                        nameAr: RULE_LABELS[newRuleType].ar,
+                        ruleType: newRuleType,
+                        targetField: newRuleField,
+                        enabled: true,
+                      },
+                    ]);
+                    setNewRuleField("");
+                  }}
+                >
+                  <select
+                    aria-label="Rule"
+                    value={newRuleType}
+                    onChange={(e) => setNewRuleType(e.target.value as ValidationRuleDefinition["ruleType"])}
+                    className="px-2 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900"
+                  >
+                    {Object.entries(RULE_LABELS).map(([key, label]) => (
+                      <option key={key} value={key}>
+                        {label.en}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Field"
+                    value={newRuleField}
+                    onChange={(e) => setNewRuleField(e.target.value)}
+                    className="px-2 py-1.5 border border-zinc-200 dark:border-zinc-800 rounded bg-white dark:bg-zinc-900"
+                  >
+                    <option value="">Choose a field</option>
+                    {schemaFields.map((f) => (
+                      <option key={f.key} value={f.key}>
+                        {f.key}
+                      </option>
+                    ))}
+                  </select>
+                  <button type="submit" disabled={!newRuleField} className="px-3 py-1.5 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-semibold rounded disabled:opacity-40 flex items-center gap-1">
+                    <Plus className="w-3 h-3" />
+                    <span>Add rule</span>
+                  </button>
+                </form>
+              )}
             </div>
           )}
 

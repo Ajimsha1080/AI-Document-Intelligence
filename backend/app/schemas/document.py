@@ -1,6 +1,6 @@
 from typing import List, Optional, Dict, Any
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class BoundingBoxSchema(BaseModel):
     x: float
@@ -25,7 +25,6 @@ class ExtractedFieldResponse(BaseModel):
 class DocumentPageResponse(BaseModel):
     id: str
     page_number: int
-    image_path: str
     width: int
     height: int
 
@@ -69,9 +68,8 @@ class DocumentListResponse(BaseModel):
     documents: List[DocumentResponse]
 
 class FieldCorrectionRequest(BaseModel):
-    corrected_value: Optional[str] = None
-    value: Optional[str] = None
-    reason: Optional[str] = None
+    corrected_value: str = Field(..., max_length=1000)
+    reason: Optional[str] = Field(None, max_length=500)
 
     @model_validator(mode="before")
     @classmethod
@@ -79,8 +77,20 @@ class FieldCorrectionRequest(BaseModel):
         if isinstance(data, dict):
             val = data.get("corrected_value") if data.get("corrected_value") is not None else data.get("value")
             if val is not None:
-                data["corrected_value"] = str(val)
+                data = {**data, "corrected_value": str(val).strip()}
         return data
 
 class RejectDocumentRequest(BaseModel):
-    rejection_reason: Optional[str] = None
+    rejection_reason: Optional[str] = Field(None, max_length=500)
+
+class ReprocessRequest(BaseModel):
+    document_type_code: Optional[str] = Field(None, max_length=64)
+
+class DocumentStatsResponse(BaseModel):
+    total: int
+    by_status: Dict[str, int]
+    by_type: Dict[str, int]
+    auto_approved: int
+    processed: int
+    straight_through_rate: Optional[float] = None
+    p95_processing_ms: Optional[float] = None

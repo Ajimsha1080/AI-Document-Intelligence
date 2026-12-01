@@ -1,10 +1,14 @@
 from contextlib import asynccontextmanager
 import asyncio
 import json
-from fastapi import FastAPI, Request, Response
+import uuid
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from app.api.deps import AuthenticatedActor, require_permission
 from app.api.v1.router import api_router
+from app.core.rbac import Permission
 from app.core.config import settings
 from app.services.model_engine.factory import get_model_provider
 import logging
@@ -47,8 +51,18 @@ async def lifespan(app: FastAPI):
             "Arabic document extraction will fail or report null fields until tesseract-ocr-ara is installed."
         )
 
-    if settings.STRICT_LOCAL_ONLY:
-        logger.info("UAE Sovereign Guard ACTIVE: Egress to non-whitelisted cross-border endpoints is blocked.")
+    if settings.ENVIRONMENT.lower() == "production" and not {"ara", "eng"} <= set(loaded_langs):
+        raise RuntimeError("Refusing to start in production: Tesseract with 'ara' and 'eng' is required.")
+
+    if settings.DEMO_MODE and settings.ENVIRONMENT.lower() != "production":
+        logger.warning("DEMO_MODE is on: anyone who can reach this server gets admin access to the demo workspace.")
+
+    # Local SQLite convenience: production databases are managed by Alembic only
+    if settings.DATABASE_URL.startswith("sqlite") and settings.ENVIRONMENT.lower() != "production":
+        import app.models  # noqa: F401
+        from app.core.database import Base, engine
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
     # Run idempotent seed if enabled (never in production)
     from app.core.seed import run_seed_if_enabled
@@ -110,8 +124,9 @@ app = FastAPI(
     description="Multi-Tenant Document Intelligence SaaS compliant with UAE PDPL Federal Decree-Law No. 45/2021",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if settings.ENVIRONMENT.lower() == "production" else "/docs",
+    redoc_url=None if settings.ENVIRONMENT.lower() == "production" else "/redoc",
+    openapi_url=None if settings.ENVIRONMENT.lower() == "production" else "/openapi.json",
 )
 
 # CORS Middleware with strict origin validation
@@ -143,6 +158,9 @@ async def uae_compliance_headers_middleware(request: Request, call_next):
     response.headers["X-Data-Sovereignty-Region"] = settings.CURRENT_REGION
     response.headers["X-Compliance-PDPL"] = "UAE-Federal-Law-45-2021"
     response.headers["X-Model-Provider-Mode"] = actual_backend
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 @app.exception_handler(Exception)
@@ -151,13 +169,15 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     Catches all unhandled exceptions and guarantees CORS headers are preserved.
     Prevents browser CORS errors from masking underlying backend exceptions.
     """
-    logger.error(f"Unhandled exception during {request.method} {request.url.path}: {exc}", exc_info=True)
+    # Details stay in the server log: exception text can contain SQL parameters and paths
+    error_id = uuid.uuid4().hex[:12]
+    logger.error(f"Unhandled exception {error_id} during {request.method} {request.url.path}", exc_info=exc)
     origin = request.headers.get("origin")
     response = JSONResponse(
         status_code=500,
-        content={"detail": f"Server error: {str(exc) or 'Internal server error'}"}
+        content={"detail": f"Internal server error (reference {error_id})"}
     )
-    if origin and (origin in settings.ALLOWED_ORIGINS or "*" in settings.ALLOWED_ORIGINS):
+    if origin and origin in settings.ALLOWED_ORIGINS:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -166,120 +186,83 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
+async def _service_status() -> dict:
+    from sqlalchemy import text
+    from app.core.database import AsyncSessionLocal
+    from app.worker.queue import get_redis_client
+    from app.services.storage_service import storage_service
+
+    async def database() -> str:
+        try:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+            return "healthy"
+        except Exception as e:
+            logger.error(f"Health check DB failed: {type(e).__name__}")
+            return "unhealthy"
+
+    def redis_state() -> str:
+        try:
+            client = get_redis_client()
+            if client is None:
+                return "unavailable"
+            client.ping()
+            return "healthy"
+        except Exception as e:
+            logger.error(f"Health check Redis failed: {type(e).__name__}")
+            return "unhealthy"
+
+    def storage_state() -> str:
+        try:
+            storage_service.check()
+            return "healthy"
+        except Exception as e:
+            logger.error(f"Health check storage failed: {type(e).__name__}")
+            return "unhealthy"
+
+    states = {
+        "database": await database(),
+        "redis": await run_in_threadpool(redis_state),
+        "storage": await run_in_threadpool(storage_state),
+    }
+    # Without Redis, development runs jobs in a local thread; production cannot process at all
+    redis_ok = states["redis"] == "healthy" or (
+        states["redis"] == "unavailable" and settings.ENVIRONMENT.lower() != "production"
+    )
+    healthy = states["database"] == "healthy" and states["storage"] == "healthy" and redis_ok
+    return {"status": "healthy" if healthy else "degraded", **states}
+
+
 @app.get("/health", tags=["Health & Compliance"])
 async def health_check(response: Response):
-    """
-    Sovereign health check listing:
-    - OCR engine & loaded languages
-    - Database connection status
-    - Redis queue connection status
-    - Storage connection status
-    - Model backend
-    Reports unvarnished truth; logs details on failure and returns 'unhealthy'.
-    """
+    """Public liveness check. Configuration details are at /api/v1/system/status (admins)."""
+    result = await _service_status()
+    if result["database"] != "healthy":
+        response.status_code = 503
+    return result
+
+
+@app.get(f"{settings.API_V1_STR}/system/status", tags=["Health & Compliance"])
+async def system_status(actor: AuthenticatedActor = Depends(require_permission(Permission.TENANT_MANAGE))):
+    """What is actually running: OCR engine and languages, embedding model, language model."""
     from app.services.model_engine.local_ocr_adapter import LocalOCRAdapter
-    from app.core.database import AsyncSessionLocal
-    from sqlalchemy import text
-    import os
+    from app.services.rag.providers import get_default_embedding_provider, get_loaded_models
+    from app.services.rag.rag_service import rag_service
 
-    ocr_info = LocalOCRAdapter.get_ocr_info()
-    engine_name = ocr_info.get("ocr_engine", "none")
-    loaded_langs = ocr_info.get("ocr_languages", [])
-    ocr_available = LocalOCRAdapter.is_available()
-
-    # 1. Database connection check
-    db_status = "healthy"
-    try:
-        async with AsyncSessionLocal() as session:
-            await session.execute(text("SELECT 1"))
-    except Exception as e:
-        logger.error(f"Health check DB connection failed: {e}")
-        db_status = "unhealthy"
-
-    # 2. Redis queue check
-    redis_status = "healthy"
-    try:
-        from app.worker.queue import get_redis_client
-        client = get_redis_client()
-        if client is not None:
-            client.ping()
-        else:
-            redis_status = "unavailable"
-    except Exception as e:
-        logger.error(f"Health check Redis connection failed: {e}")
-        redis_status = "unhealthy"
-
-    # 3. Storage check
-    storage_status = "healthy"
-    try:
-        if not os.path.exists(settings.LOCAL_STORAGE_DIR):
-            os.makedirs(settings.LOCAL_STORAGE_DIR, exist_ok=True)
-    except Exception as e:
-        logger.error(f"Health check Storage access failed: {e}")
-        storage_status = "unhealthy"
-
-    # 4. Model Provider Backend
-    try:
-        actual_backend = get_cached_backend_name()
-        provider = get_model_provider()
-        is_mock = getattr(provider, "is_mock", False)
-    except Exception as e:
-        logger.error(f"Health check Model Provider failed: {e}")
-        actual_backend = "unavailable"
-        is_mock = False
-
-    if actual_backend == "local" and not ocr_available:
-        actual_backend = "mock-fallback"
-        is_mock = True
-
-    response.headers["x-model-provider-mode"] = actual_backend
-
-    # 5. Check actually loaded models
-    from app.services.rag.providers import (
-        FastEmbedMultilingualProvider,
-        check_ollama_reachable,
-        get_loaded_models
-    )
-    models_loaded = get_loaded_models()
-
-    if FastEmbedMultilingualProvider._singleton_model is not None:
-        rag_embedding_engine = f"fastembed/{FastEmbedMultilingualProvider._singleton_model_name}"
-    else:
-        rag_embedding_engine = "local_hashing/128dim"
-
-    ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-    ollama_model = os.environ.get("DOCS_LLM_MODEL", "qwen2.5:3b")
-    ollama_online = await check_ollama_reachable(ollama_host, timeout=0.5)
-    if ollama_online:
-        rag_generator = f"local_ollama/{ollama_model}"
-        models_loaded.append(rag_generator)
-    else:
-        rag_generator = "sovereign_local_generator"
-
-    if ocr_available and engine_name != "none":
-        models_loaded.append(f"ocr/{engine_name}")
-
-    overall_healthy = (
-        db_status == "healthy" and
-        ("unhealthy" not in redis_status) and
-        storage_status == "healthy"
-    )
-
+    ocr = await run_in_threadpool(LocalOCRAdapter.get_ocr_info)
+    embedder = get_default_embedding_provider()
+    loaded = get_loaded_models()
+    llm = await rag_service.generator.resolve_model()
     return {
-        "status": "healthy" if overall_healthy else "degraded",
+        **await _service_status(),
         "environment": settings.ENVIRONMENT,
+        "demo_mode": settings.DEMO_MODE,
         "region": settings.CURRENT_REGION,
         "strict_local_only": settings.STRICT_LOCAL_ONLY,
-        "in_country_storage": settings.ENFORCE_IN_COUNTRY_STORAGE,
-        "database": db_status,
-        "redis": redis_status,
-        "storage": storage_status,
-        "model_backend": actual_backend,
-        "model_backend_configured": settings.MODEL_PROVIDER_BACKEND,
-        "is_mock": is_mock,
-        "ocr_engine": engine_name,
-        "ocr_languages": loaded_langs,
-        "rag_embedding_engine": rag_embedding_engine,
-        "rag_generator": rag_generator,
-        "models_loaded": models_loaded,
+        "model_backend": get_cached_backend_name(),
+        "ocr_engine": ocr.get("ocr_engine", "none"),
+        "ocr_languages": ocr.get("ocr_languages", []),
+        "rag_embedding_engine": loaded[0] if loaded else f"keyword hashing/{embedder.dim}dim",
+        "rag_generator": f"local_ollama/{llm}" if llm else "offline (extractive)",
+        "llm_host_blocked": rag_service.generator.blocked,
     }
