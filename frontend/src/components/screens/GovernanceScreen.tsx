@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useApp } from "@/context/AppContext";
 import { api } from "@/lib/api";
 import { Send, Eye, EyeOff, Search, Download, Trash2 } from "lucide-react";
@@ -46,6 +46,14 @@ export function GovernanceScreen() {
   const [isSavingWebhook, setIsSavingWebhook] = useState(false);
   const [webhookResult, setWebhookResult] = useState<any>(null);
 
+  useEffect(() => {
+    if (retentionDays) setSliderDays(retentionDays);
+  }, [retentionDays]);
+
+  useEffect(() => {
+    if (contextWebhookUrl !== undefined) setWebhookUrl(contextWebhookUrl);
+  }, [contextWebhookUrl]);
+
   // Team invite state
   const [inviteName, setInviteName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
@@ -78,9 +86,8 @@ export function GovernanceScreen() {
     setIsSavingRetention(true);
     try {
       await saveRetentionDays(sliderDays);
-      showToast("success", `Retention updated to ${sliderDays} days`, "تم تحديث مدة الاستبقاء");
-    } catch (err: any) {
-      showToast("error", err.message || "Failed to update retention", "تعذر تحديث الاستبقاء");
+    } catch {
+      // Toast handled in AppContext
     } finally {
       setIsSavingRetention(false);
     }
@@ -90,9 +97,8 @@ export function GovernanceScreen() {
     setIsSweeping(true);
     try {
       await runRetentionSweep();
-      showToast("success", "Retention sweep executed for caller tenant", "تم تشغيل مسح الاستبقاء للمستأجر الحالي");
-    } catch (err: any) {
-      showToast("error", err.message || "Sweep failed", "فشل تشغيل المسح");
+    } catch {
+      // Toast handled in AppContext
     } finally {
       setIsSweeping(false);
     }
@@ -105,9 +111,8 @@ export function GovernanceScreen() {
       const fullKey = await generateApiKey(newKeyName.trim(), newKeyRole);
       setCreatedKeyValue(fullKey);
       setNewKeyName("");
-      showToast("success", "API key created", "تم إنشاء مفتاح API");
-    } catch (err: any) {
-      showToast("error", err.message || "Failed to create key", "تعذر إنشاء المفتاح");
+    } catch {
+      // Toast handled in AppContext
     }
   };
 
@@ -115,9 +120,8 @@ export function GovernanceScreen() {
     if (confirm("Are you sure you want to revoke this API key?")) {
       try {
         await revokeApiKey(id);
-        showToast("info", "API key revoked", "تم إبطال المفتاح");
-      } catch (err: any) {
-        showToast("error", err.message || "Failed to revoke key", "تعذر إبطال المفتاح");
+      } catch {
+        // Toast handled in AppContext
       }
     }
   };
@@ -127,9 +131,8 @@ export function GovernanceScreen() {
     try {
       const res = await testWebhook(webhookUrl);
       setWebhookResult(res);
-      showToast("info", "Webhook test evaluated", "تم تقييم اختبار الويب هوك");
-    } catch (err: any) {
-      showToast("error", err.message || "Webhook test failed", "فشل اختبار الويب هوك");
+    } catch {
+      // Toast handled in AppContext
     } finally {
       setIsTestingWebhook(false);
     }
@@ -162,10 +165,34 @@ export function GovernanceScreen() {
       await addUser(inviteName.trim(), inviteEmail.trim(), inviteRole, invitePassword);
       setInviteName("");
       setInviteEmail("");
-      showToast("success", "User added to workspace", "تمت إضافة المستخدم بنجاح");
-    } catch (err: any) {
-      showToast("error", err.message || "Failed to add user", "تعذر إضافة المستخدم");
+      setInvitePassword("");
+    } catch {
+      // Toast handled in AppContext
     }
+  };
+
+  const handleExportAuditCsv = () => {
+    const escapeCsv = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [
+      ["timestamp", "actor_email", "actor_role", "action", "details", "ip_address"],
+      ...filteredLogs.map((l) => [
+        l.timestamp || "",
+        l.actorEmail || "",
+        l.actorRole || "",
+        l.action || "",
+        l.detailsEn || "",
+        l.ipAddress || "",
+      ]),
+    ];
+    const csv = rows.map((r) => r.map(escapeCsv).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sovereign_audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("info", "Audit CSV downloaded", "تم تنزيل سجل التدقيق بصيغة CSV");
   };
 
   return (
@@ -253,8 +280,8 @@ export function GovernanceScreen() {
 
               <button
                 type="button"
-                onClick={() => showToast("info", "Signed CSV export triggered", "تم تصدير سجل التدقيق")}
-                className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium flex items-center gap-1"
+                onClick={handleExportAuditCsv}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium flex items-center gap-1 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export CSV</span>

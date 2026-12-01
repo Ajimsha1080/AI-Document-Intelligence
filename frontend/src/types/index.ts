@@ -1,4 +1,4 @@
-export type DocumentStatus = "queued" | "processing" | "needs_review" | "approved" | "failed";
+export type DocumentStatus = "queued" | "processing" | "needs_review" | "approved" | "rejected" | "failed";
 export type DocumentTypeCode = "emirates_id" | "uae_trade_license" | "commercial_invoice";
 export type FieldDataType = "string" | "number" | "date" | "regex" | "currency";
 

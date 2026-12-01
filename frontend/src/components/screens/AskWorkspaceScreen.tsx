@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useApp } from "@/context/AppContext";
 import { api } from "@/lib/api";
 import { Sparkles, ShieldCheck, CornerDownLeft, Download, Bookmark } from "lucide-react";
@@ -14,10 +14,19 @@ interface CitationSource {
   score: string;
 }
 
+const DEFAULT_QUERIES = [
+  "Which trade licences expire this quarter?",
+  "VAT total on INV-20931",
+  "Who is the manager of Example Trading?",
+  "Any passports expiring in 90 days?",
+];
+
 export function AskWorkspaceScreen() {
   const { documents, showToast } = useApp();
   const [query, setQuery] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [savedQueries, setSavedQueries] = useState<string[]>(DEFAULT_QUERIES);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [messages, setMessages] = useState<
     { role: "user" | "assistant"; content: string; citations?: CitationSource[] }[]
   >([
@@ -68,6 +77,45 @@ export function AskWorkspaceScreen() {
 
   const [activeSources, setActiveSources] = useState<CitationSource[]>(messages[1].citations || []);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setMessages([]);
+        setActiveSources([]);
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleExportAnswerCsv = (answerText: string, citations?: CitationSource[]) => {
+    const escapeCsv = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows: string[][] = [["type", "citation_num", "document", "location", "excerpt_or_answer"]];
+    rows.push(["answer", "", "", "", answerText]);
+    (citations || []).forEach((c) => {
+      rows.push(["citation", String(c.n), c.file, c.where, c.quote]);
+    });
+    const csv = rows.map((r) => r.map(escapeCsv).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sovereign_rag_answer_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("info", "Answer exported as CSV", "تم تصدير الإجابة بتنسيق CSV");
+  };
+
+  const handleSaveView = (assistantIdx: number) => {
+    const prevUserMsg = [...messages.slice(0, assistantIdx)].reverse().find((m) => m.role === "user");
+    const questionText = prevUserMsg?.content?.trim();
+    if (!questionText) return;
+    setSavedQueries((prev) => (prev.includes(questionText) ? prev : [questionText, ...prev].slice(0, 8)));
+    showToast("success", "Saved to recent queries", "تم الحفظ في الاستعلامات المحفوظة");
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!query.trim() || isStreaming) return;
@@ -81,14 +129,20 @@ export function AskWorkspaceScreen() {
       // Connect to real RAG query API
       const response = await api.rag.query(userText);
       const answer = response.answer || "No verified information found in tenant documents.";
-      const citations = (response.citations || []).map((c: any, i: number) => ({
-        id: `s-${i + 1}`,
-        n: i + 1,
-        file: c.document_name || "Document",
-        where: `Page ${c.page || 1}`,
-        quote: c.snippet || c.chunk_text || "Verified sovereign text excerpt",
-        score: `${Math.round((c.score || 0.95) * 100)}% match`,
-      }));
+      const docNameById = new Map(documents.map((d) => [d.id, d.fileName]));
+      const citations = (response.citations || []).map((c: any, i: number) => {
+        const resolvedName =
+          c.document_name || (c.document_id ? docNameById.get(c.document_id) : undefined) || "Document";
+        const scoreVal = typeof c.score === "number" ? c.score : response.confidence || 0.95;
+        return {
+          id: `s-${i + 1}`,
+          n: i + 1,
+          file: resolvedName,
+          where: `Page ${c.page || 1}`,
+          quote: c.snippet || c.chunk_text || "Verified sovereign text excerpt",
+          score: `${Math.round(scoreVal * 100)}% match`,
+        };
+      });
 
       setMessages((prev) => [
         ...prev,
@@ -134,16 +188,14 @@ export function AskWorkspaceScreen() {
 
         <div className="flex flex-col gap-1">
           <span className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider px-2">Recent Queries</span>
-          {[
-            "Which trade licences expire this quarter?",
-            "VAT total on INV-20931",
-            "Who is the manager of Example Trading?",
-            "Any passports expiring in 90 days?",
-          ].map((q, idx) => (
+          {savedQueries.map((q, idx) => (
             <button
               key={idx}
-              onClick={() => setQuery(q)}
-              className="p-2 text-start rounded-lg text-xs text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition truncate"
+              onClick={() => {
+                setQuery(q);
+                inputRef.current?.focus();
+              }}
+              className="p-2 text-start rounded-lg text-xs text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition truncate cursor-pointer"
             >
               {q}
             </button>
@@ -167,7 +219,7 @@ export function AskWorkspaceScreen() {
             <span className="px-2.5 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-semibold border border-zinc-200 dark:border-zinc-700">
               In-Region Model
             </span>
-            <span>Grounded against {approvedDocsCount || 214} verified documents</span>
+            <span>Grounded against {approvedDocsCount} approved of {documents.length} tenant documents</span>
           </div>
           <span className="text-zinc-400 font-medium text-[11px]">UAE North Sovereign Zone</span>
         </div>
@@ -203,16 +255,16 @@ export function AskWorkspaceScreen() {
                   <div className="flex items-center gap-2 pt-1 text-xs">
                     <button
                       type="button"
-                      onClick={() => showToast("info", "Answer exported as CSV", "تم تصدير الإجابة بتنسيق CSV")}
-                      className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1"
+                      onClick={() => handleExportAnswerCsv(m.content, m.citations)}
+                      className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1 cursor-pointer"
                     >
                       <Download className="w-3 h-3" />
                       <span>Export CSV</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => showToast("success", "Saved to team views", "تم الحفظ في العروض")}
-                      className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1"
+                      onClick={() => handleSaveView(idx)}
+                      className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1 cursor-pointer"
                     >
                       <Bookmark className="w-3 h-3" />
                       <span>Save as view</span>
@@ -235,6 +287,7 @@ export function AskWorkspaceScreen() {
         <div className="p-4 border-t border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-950/40">
           <form onSubmit={handleSend} className="relative flex items-center">
             <input
+              ref={inputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}

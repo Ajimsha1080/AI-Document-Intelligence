@@ -149,6 +149,7 @@ async def route_and_lookup_structured_field(
     citation = {
         "chunk_id": field_record.id,
         "document_id": field_record.document_id,
+        "document_name": file_name,
         "page": field_record.page_number,
         "bounding_box": field_record.bounding_box,
         "snippet": f"Field '{field_record.field_name}': {val}{unreviewed_suffix_en}"

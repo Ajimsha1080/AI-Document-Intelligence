@@ -4,10 +4,12 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, and_
 
 from app.core.database import get_db
 from app.core.rbac import Permission
 from app.core.security import mask_pii_text
+from app.models.document import Document
 from app.api.deps import require_permission, require_stream_permission, AuthenticatedActor
 from app.schemas.rag import RAGQueryRequest, RAGQueryResponse
 from app.services.rag.rag_service import rag_service
@@ -15,6 +17,20 @@ from app.services.rag.prompt_guard import check_prompt_injection
 from app.services.rag.query_router import route_and_lookup_structured_field
 
 router = APIRouter(prefix="/rag", tags=["Sovereign RAG"])
+
+async def _attach_document_names(db: AsyncSession, tenant_id: str, citations: list) -> None:
+    """Populate missing document_name fields on citations from tenant-scoped Document rows."""
+    doc_ids = {c.get("document_id") for c in citations if isinstance(c, dict) and c.get("document_id") and not c.get("document_name")}
+    if not doc_ids:
+        return
+    stmt = select(Document.id, Document.file_name).where(
+        and_(Document.tenant_id == tenant_id, Document.id.in_(list(doc_ids)))
+    )
+    rows = (await db.execute(stmt)).all()
+    name_map = {doc_id: file_name for doc_id, file_name in rows}
+    for c in citations:
+        if isinstance(c, dict) and not c.get("document_name") and c.get("document_id") in name_map:
+            c["document_name"] = name_map[c["document_id"]]
 
 @router.post("/query", response_model=RAGQueryResponse)
 async def query_documents(
@@ -35,6 +51,9 @@ async def query_documents(
         document_id=payload.document_id,
         top_k=payload.top_k
     )
+
+    if "citations" in res and isinstance(res["citations"], list):
+        await _attach_document_names(db, actor.tenant_id, res["citations"])
 
     if actor.role != "admin":
         if "answer" in res and res["answer"]:
@@ -123,6 +142,18 @@ async def stream_rag_answer(
         )
 
     # 4. Stream real Ollama tokens or deliver fallback without claiming real-time
+    doc_ids = {c.get("document_id") for c in retrieved_chunks[:3] if c.get("document_id")}
+    doc_name_map = {}
+    if doc_ids:
+        doc_rows = (
+            await db.execute(
+                select(Document.id, Document.file_name).where(
+                    and_(Document.tenant_id == actor.tenant_id, Document.id.in_(list(doc_ids)))
+                )
+            )
+        ).all()
+        doc_name_map = {did: fname for did, fname in doc_rows}
+
     async def sse_event_generator():
         valid_chunk_ids = {c["id"] for c in retrieved_chunks}
         citations = []
@@ -131,9 +162,11 @@ async def stream_rag_answer(
                 snippet = c.get("chunk_text", "")[:150]
                 if actor.role != "admin":
                     snippet = mask_pii_text(snippet)
+                did = c.get("document_id")
                 citations.append({
                     "chunk_id": c["id"],
-                    "document_id": c.get("document_id"),
+                    "document_id": did,
+                    "document_name": doc_name_map.get(did),
                     "page": c.get("page_number", 1),
                     "bounding_box": c.get("bounding_box"),
                     "snippet": snippet

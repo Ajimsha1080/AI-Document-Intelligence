@@ -24,10 +24,18 @@ export function Sidebar() {
     language,
     isMobileMenuOpen,
     setIsMobileMenuOpen,
+    setInboxFilter,
+    setInboxTypeFilter,
   } = useApp();
 
   const totalCount = documents.length;
   const needsReviewCount = documents.filter((d) => d.status === "needs_review").length;
+  const emiratesIdNeedsReviewCount = documents.filter(
+    (d) => d.documentType === "emirates_id" && d.status === "needs_review"
+  ).length;
+  const invoiceOrLicenseCount = documents.filter(
+    (d) => d.documentType === "commercial_invoice" || d.documentType === "uae_trade_license"
+  ).length;
 
   const navLinks = [
     {
@@ -85,6 +93,10 @@ export function Sidebar() {
   };
 
   const handleNavigate = (id: ScreenId) => {
+    if (id === "command") {
+      setInboxFilter("all");
+      setInboxTypeFilter(null);
+    }
     setCurrentScreen(id);
     setIsMobileMenuOpen(false);
   };
@@ -141,18 +153,28 @@ export function Sidebar() {
             Saved Views
           </span>
           <button
-            onClick={() => handleNavigate("command")}
+            onClick={() => {
+              setInboxFilter("needs_review");
+              setInboxTypeFilter("emirates_id");
+              setCurrentScreen("command");
+              setIsMobileMenuOpen(false);
+            }}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 transition text-start cursor-pointer"
           >
-            <span>Expiring IDs</span>
-            <span className="text-xs text-zinc-400 font-semibold">12</span>
+            <span>IDs Needing Review</span>
+            <span className="text-xs text-zinc-400 font-semibold">{emiratesIdNeedsReviewCount}</span>
           </button>
           <button
-            onClick={() => handleNavigate("command")}
+            onClick={() => {
+              setInboxFilter("all");
+              setInboxTypeFilter("commercial_invoice");
+              setCurrentScreen("command");
+              setIsMobileMenuOpen(false);
+            }}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 transition text-start cursor-pointer"
           >
-            <span>Invoices &gt; AED 100k</span>
-            <span className="text-xs text-zinc-400 font-semibold">4</span>
+            <span>Invoices &amp; Licenses</span>
+            <span className="text-xs text-zinc-400 font-semibold">{invoiceOrLicenseCount}</span>
           </button>
         </div>
 

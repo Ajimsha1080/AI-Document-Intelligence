@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useApp, ScreenId } from "@/context/AppContext";
 import {
   Search,
@@ -30,7 +30,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const navCommands = [
+  const navCommands = useMemo(() => [
     { id: "command", label: "Inbox & Command Center", labelAr: "صندوق الوارد ومركز العمليات", icon: FileText, screen: "command" as ScreenId, desc: "Real-time document feed and throughput metrics" },
     { id: "review", label: "Review Queue (HITL)", labelAr: "طابور المراجعة والتدقيق", icon: CheckSquare, screen: "review" as ScreenId, desc: "Human-in-the-loop field validation and visual bounding boxes" },
     { id: "ask", label: "Ask Documents (Sovereign RAG)", labelAr: "استعلام المستندات (الذكاء السيادي)", icon: Sparkles, screen: "ask" as ScreenId, desc: "Grounded conversational query across approved archives" },
@@ -39,24 +39,32 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     { id: "team", label: "Team & Roles", labelAr: "فريق العمل والصلاحيات", icon: Users, screen: "team" as ScreenId, desc: "RBAC tenant members and API credential keys" },
     { id: "welcome", label: "Getting Started & Samples", labelAr: "دليل البدء والمستندات التجريبية", icon: Shield, screen: "welcome" as ScreenId, desc: "Platform onboarding and sample Emirates ID / Trade licenses" },
     { id: "landing", label: "Landing Showcase", labelAr: "صفحة العرض الرئيسية", icon: ArrowRight, screen: "landing" as ScreenId, desc: "Sovereign platform architecture overview and live metrics" },
-  ];
+  ], []);
 
-  const filteredNav = navCommands.filter(
-    (c) =>
-      c.label.toLowerCase().includes(query.toLowerCase()) ||
-      c.labelAr.includes(query) ||
-      c.desc.toLowerCase().includes(query.toLowerCase())
+  const filteredNav = useMemo(
+    () =>
+      navCommands.filter(
+        (c) =>
+          c.label.toLowerCase().includes(query.toLowerCase()) ||
+          c.labelAr.includes(query) ||
+          c.desc.toLowerCase().includes(query.toLowerCase())
+      ),
+    [navCommands, query]
   );
 
-  const filteredDocs = documents
-    .filter(
-      (d) =>
-        d.fileName.toLowerCase().includes(query.toLowerCase()) ||
-        d.referenceNumber.toLowerCase().includes(query.toLowerCase()) ||
-        d.documentType.toLowerCase().includes(query.toLowerCase()) ||
-        (d.documentTypeNameEn || "").toLowerCase().includes(query.toLowerCase())
-    )
-    .slice(0, 5);
+  const filteredDocs = useMemo(
+    () =>
+      documents
+        .filter(
+          (d) =>
+            d.fileName.toLowerCase().includes(query.toLowerCase()) ||
+            d.referenceNumber.toLowerCase().includes(query.toLowerCase()) ||
+            d.documentType.toLowerCase().includes(query.toLowerCase()) ||
+            (d.documentTypeNameEn || "").toLowerCase().includes(query.toLowerCase())
+        )
+        .slice(0, 5),
+    [documents, query]
+  );
 
   // Total selectable items:
   // index 0: Quick Action (Upload)
@@ -68,18 +76,18 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     setSelectedIndex(0);
   }, [query]);
 
-  const handleSelectScreen = (screen: ScreenId) => {
+  const handleSelectScreen = useCallback((screen: ScreenId) => {
     setCurrentScreen(screen);
     onClose();
-  };
+  }, [onClose, setCurrentScreen]);
 
-  const handleSelectDoc = (docId: string) => {
+  const handleSelectDoc = useCallback((docId: string) => {
     setSelectedDocumentId(docId);
     setCurrentScreen("review");
     onClose();
-  };
+  }, [onClose, setCurrentScreen, setSelectedDocumentId]);
 
-  const handleExecuteSelected = () => {
+  const handleExecuteSelected = useCallback(() => {
     if (selectedIndex === 0) {
       onClose();
       setIsUploadModalOpen(true);
@@ -96,7 +104,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     if (docIndex >= 0 && docIndex < filteredDocs.length) {
       handleSelectDoc(filteredDocs[docIndex].id);
     }
-  };
+  }, [selectedIndex, onClose, setIsUploadModalOpen, filteredNav, handleSelectScreen, filteredDocs, handleSelectDoc]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -124,7 +132,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose, selectedIndex, totalItems, filteredNav, filteredDocs]);
+  }, [isOpen, onClose, totalItems, handleExecuteSelected]);
 
   if (!isOpen) return null;
 

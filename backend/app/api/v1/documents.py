@@ -466,11 +466,19 @@ async def get_document_preview(
         import pypdfium2 as pdfium
         try:
             pdf = pdfium.PdfDocument(content)
+            if len(pdf) == 0:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="PDF has no pages")
             page_idx = min(page - 1, len(pdf) - 1)
             pil_image = pdf[page_idx].render(scale=2.5).to_pil()
             buf = io.BytesIO()
             pil_image.save(buf, format="PNG")
-            return Response(content=buf.getvalue(), media_type="image/png")
+            return Response(
+                content=buf.getvalue(),
+                media_type="image/png",
+                headers={"Cache-Control": "private, max-age=60"}
+            )
+        except HTTPException:
+            raise
         except Exception:
             return Response(content=content, media_type=doc.mime_type)
 
@@ -684,6 +692,7 @@ async def approve_document(
     id: str,
     request: Request,
     force: bool = Query(False),
+    reason: Optional[str] = Query(None),
     actor: AuthenticatedActor = Depends(require_permission(Permission.DOCUMENT_APPROVE)),
     db: AsyncSession = Depends(get_db)
 ):
@@ -762,6 +771,7 @@ async def approve_document(
         details={
             "file_name": doc.file_name,
             "force_override": is_forced,
+            "reason": reason,
             "failed_validations_count": len(failed_errors),
             "webhook_dispatched": webhook_meta.get("dispatched"),
             "webhook_signature": webhook_meta.get("signature")

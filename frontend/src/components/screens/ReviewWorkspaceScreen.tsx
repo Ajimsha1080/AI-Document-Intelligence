@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useApp } from "@/context/AppContext";
 import { ExtractedField } from "@/types";
 import { api } from "@/lib/api";
@@ -32,10 +32,18 @@ export function ReviewWorkspaceScreen() {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editValue, setEditValue] = useState<string>("");
   const [rotation, setRotation] = useState<number>(0);
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [isApproving, setIsApproving] = useState<boolean>(false);
   const [isRejecting, setIsRejecting] = useState<boolean>(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [isLoadingFile, setIsLoadingFile] = useState<boolean>(false);
+
+  // Reset page and rotation when switching documents
+  useEffect(() => {
+    setCurrentPage(1);
+    setRotation(0);
+    setEditingKey(null);
+  }, [doc?.id]);
 
   // Fetch full document details (fields, validation results, pages)
   useEffect(() => {
@@ -62,12 +70,12 @@ export function ReviewWorkspaceScreen() {
   }, [doc?.id]);
 
   const currentDoc = (detailedDoc && detailedDoc.id === doc?.id) ? detailedDoc : doc;
-  const isPdf = currentDoc?.fileName?.toLowerCase().endsWith(".pdf") || false;
+  const totalPages = Math.max(1, currentDoc?.pageCount || 1);
 
   // Auto-refresh when document is processing or queued
   useEffect(() => {
     if (!doc?.id) return;
-    if (currentDoc.status !== "processing" && currentDoc.status !== "queued") return;
+    if (currentDoc?.status !== "processing" && currentDoc?.status !== "queued") return;
 
     const timer = setInterval(async () => {
       try {
@@ -83,7 +91,7 @@ export function ReviewWorkspaceScreen() {
     }, 1500);
 
     return () => clearInterval(timer);
-  }, [doc?.id, currentDoc.status, refreshDocuments]);
+  }, [doc?.id, currentDoc?.status, refreshDocuments]);
 
   useEffect(() => {
     if (!doc?.id) return;
@@ -91,7 +99,7 @@ export function ReviewWorkspaceScreen() {
     let isMounted = true;
     setIsLoadingFile(true);
 
-    api.documents.getFileBlobUrl(doc.id)
+    api.documents.getFileBlobUrl(doc.id, currentPage)
       .then((url) => {
         if (!isMounted) {
           URL.revokeObjectURL(url);
@@ -114,24 +122,13 @@ export function ReviewWorkspaceScreen() {
         URL.revokeObjectURL(activeUrl);
       }
     };
-  }, [doc?.id]);
+  }, [doc?.id, currentPage]);
 
-  if (!doc) {
-    return (
-      <div className="p-12 text-center text-zinc-500 flex flex-col items-center gap-3">
-        <span>No document selected for review.</span>
-        <button
-          onClick={() => setCurrentScreen("command")}
-          className="px-4 py-2 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 rounded-lg text-xs font-semibold"
-        >
-          Return to Inbox
-        </button>
-      </div>
-    );
-  }
-
-  const needsReviewList = documents.filter((d) => d.status === "needs_review");
-  const currentIndex = needsReviewList.findIndex((d) => d.id === doc.id);
+  const needsReviewList = useMemo(
+    () => documents.filter((d) => d.status === "needs_review"),
+    [documents]
+  );
+  const currentIndex = needsReviewList.findIndex((d) => d.id === doc?.id);
 
   const handlePrevDoc = () => {
     if (currentIndex > 0) {
@@ -145,13 +142,14 @@ export function ReviewWorkspaceScreen() {
     }
   };
 
-  const startEdit = (field: ExtractedField) => {
+  const startEdit = useCallback((field: ExtractedField) => {
     setEditingKey(field.key);
     setEditValue(field.value || "");
     setActiveFieldKey(field.key);
-  };
+  }, [setActiveFieldKey]);
 
   const saveEdit = async (fieldKey: string) => {
+    if (!currentDoc?.id) return;
     try {
       await updateDocumentField(currentDoc.id, fieldKey, editValue);
       // Reload full document details to get updated validation results from backend
@@ -160,13 +158,13 @@ export function ReviewWorkspaceScreen() {
         if (fullDoc) setDetailedDoc(fullDoc);
       } catch {}
       setEditingKey(null);
-    } catch (err: any) {
-      showToast("error", err.message || "Failed to update field", "تعذر حفظ التعديل");
+    } catch {
+      // Error toast already handled in AppContext
     }
   };
 
   // Real validation results from detailed document
-  const validationResults = currentDoc.validationResults || (currentDoc.validationErrors || []).map((e: any) => ({
+  const validationResults = currentDoc?.validationResults || (currentDoc?.validationErrors || []).map((e: any) => ({
     id: e.id,
     ruleName: e.fieldKey || "Validation Check",
     passed: false,
@@ -178,17 +176,23 @@ export function ReviewWorkspaceScreen() {
 
   const hasFailedErrors =
     failedErrorChecks.length > 0 ||
-    (currentDoc.validationErrors || []).some((e: any) => e.severity === "error" && !e.isResolved);
+    (currentDoc?.validationErrors || []).some((e: any) => e.severity === "error" && !e.isResolved);
 
-  const isApproved = currentDoc.status === "approved";
-  const isProcessing = currentDoc.status === "processing" || currentDoc.status === "queued";
-  const canApprove = (userRole === "admin" || !hasFailedErrors) && !isApproved && !isProcessing;
+  const isApproved = currentDoc?.status === "approved";
+  const isRejected = currentDoc?.status === "rejected" || currentDoc?.status === "failed";
+  const isProcessing = currentDoc?.status === "processing" || currentDoc?.status === "queued";
+  const canApprove = (userRole === "admin" || !hasFailedErrors) && !isApproved && !isProcessing && !isRejected;
 
-  const handleApprove = async (forceOverride = false) => {
+  const handleApprove = useCallback(async (forceOverride = false) => {
     if (!currentDoc?.id) return;
 
     if (isProcessing) {
       showToast("info", "Document is still being processed by the AI pipeline. Please wait a moment.", "المستند قيد المعالجة الآلية حالياً، يرجى الانتظار");
+      return;
+    }
+
+    if (isRejected) {
+      showToast("error", "Rejected documents cannot be approved.", "لا يمكن اعتماد مستند مرفوض");
       return;
     }
 
@@ -204,7 +208,7 @@ export function ReviewWorkspaceScreen() {
 
     setIsApproving(true);
     try {
-      await approveDocument(currentDoc.id, forceOverride);
+      await approveDocument(currentDoc.id, forceOverride, forceOverride ? forceReason : undefined);
       setIsForceModalOpen(false);
       // Reload full document to reflect approved state
       try {
@@ -221,13 +225,17 @@ export function ReviewWorkspaceScreen() {
     } finally {
       setIsApproving(false);
     }
-  };
+  }, [currentDoc?.id, isProcessing, isRejected, hasFailedErrors, userRole, approveDocument, forceReason, currentIndex, needsReviewList, setSelectedDocumentId, showToast]);
 
-  const handleReject = async () => {
-    if (!currentDoc?.id) return;
+  const handleReject = useCallback(async () => {
+    if (!currentDoc?.id || isProcessing || isRejected) return;
     setIsRejecting(true);
     try {
       await rejectDocument(currentDoc.id);
+      try {
+        const fullDoc = await api.documents.get(currentDoc.id);
+        if (fullDoc) setDetailedDoc(fullDoc);
+      } catch {}
       if (currentIndex < needsReviewList.length - 1) {
         setSelectedDocumentId(needsReviewList[currentIndex + 1].id);
       }
@@ -236,7 +244,49 @@ export function ReviewWorkspaceScreen() {
     } finally {
       setIsRejecting(false);
     }
-  };
+  }, [currentDoc?.id, isProcessing, isRejected, rejectDocument, currentIndex, needsReviewList, setSelectedDocumentId]);
+
+  // Wire review workspace hotkeys (A Approve, R Reject, E Edit)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isForceModalOpen || editingKey || !currentDoc) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "a" && canApprove && !isApproving) {
+        e.preventDefault();
+        handleApprove(false);
+      } else if (key === "r" && !isProcessing && !isRejected && !isRejecting) {
+        e.preventDefault();
+        handleReject();
+      } else if (key === "e" && (currentDoc.fields || []).length > 0) {
+        e.preventDefault();
+        const activeField =
+          currentDoc.fields.find((f: any) => f.key === activeFieldKey) || currentDoc.fields[0];
+        if (activeField) startEdit(activeField);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isForceModalOpen, editingKey, currentDoc, canApprove, isApproving, isProcessing, isRejected, isRejecting, activeFieldKey, handleApprove, handleReject, startEdit]);
+
+  if (!doc) {
+    return (
+      <div className="p-12 text-center text-zinc-500 flex flex-col items-center gap-3">
+        <span>No document selected for review.</span>
+        <button
+          onClick={() => setCurrentScreen("command")}
+          className="px-4 py-2 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 rounded-lg text-xs font-semibold"
+        >
+          Return to Inbox
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4 -mt-2">
@@ -298,19 +348,44 @@ export function ReviewWorkspaceScreen() {
         <section className="flex-1 lg:flex-[3] border border-zinc-200 dark:border-zinc-800 rounded-xl bg-zinc-100 dark:bg-zinc-950/60 overflow-hidden flex flex-col shadow-xs">
           {/* Viewport Toolbar */}
           <div className="flex items-center justify-between px-4 py-2.5 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
-            <span>Original · page 1 of 1 · deskewed −1.2°</span>
+            <div className="flex items-center gap-2">
+              <span>
+                Page {currentPage} of {totalPages}
+              </span>
+              {totalPages > 1 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    ‹
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentPage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    ›
+                  </button>
+                </div>
+              )}
+            </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setRotation((r) => (r + 90) % 360)}
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1"
+                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
               >
                 <RotateCw className="w-3 h-3" />
                 <span>Rotate</span>
               </button>
               <button
                 type="button"
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                onClick={() => setRotation(0)}
+                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
               >
                 Fit
               </button>
@@ -326,10 +401,15 @@ export function ReviewWorkspaceScreen() {
                 style={{ transform: `rotate(${rotation}deg)` }}
                 className="relative inline-block max-w-full rounded-xl shadow-xl overflow-hidden transition-transform duration-200 select-none border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
               >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={blobUrl}
                   alt={currentDoc.fileName}
-                  className="max-w-full max-h-[600px] object-contain block"
+                  className={`object-contain block transition-all ${
+                    rotation % 180 !== 0
+                      ? "max-w-[420px] max-h-[420px]"
+                      : "max-w-full max-h-[600px]"
+                  }`}
                 />
                 {/* Real field bounding box overlays */}
                 {(currentDoc.fields || []).map((field: any) => {
@@ -559,10 +639,10 @@ export function ReviewWorkspaceScreen() {
               <button
                 type="button"
                 onClick={handleReject}
-                disabled={isRejecting || isProcessing}
+                disabled={isRejecting || isProcessing || isRejected}
                 className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 font-semibold text-xs transition disabled:opacity-50 cursor-pointer"
               >
-                Reject Document
+                {isRejected ? "Rejected" : "Reject Document"}
               </button>
               <button
                 type="button"
@@ -586,7 +666,7 @@ export function ReviewWorkspaceScreen() {
                 ) : (
                   <>
                     <Check className="w-4 h-4" />
-                    <span>{isApproved ? "Approved" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
+                    <span>{isApproved ? "Approved" : isRejected ? "Rejected" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
                   </>
                 )}
               </button>
@@ -601,7 +681,10 @@ export function ReviewWorkspaceScreen() {
 
       {/* Admin Force Approval Modal */}
       {isForceModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+          onClick={() => setIsForceModalOpen(false)}
+        >
           <div
             className="w-full max-w-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-2xl p-6 text-zinc-900 dark:text-zinc-100 flex flex-col gap-4"
             onClick={(e) => e.stopPropagation()}

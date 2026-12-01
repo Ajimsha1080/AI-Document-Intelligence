@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { useApp } from "@/context/AppContext";
-import { DocumentStatus } from "@/types";
-import { ArrowUpRight, CheckCircle2, AlertCircle, FileText, ChevronRight, Trash2 } from "lucide-react";
+import { DocumentItem, DocumentStatus } from "@/types";
+import { api } from "@/lib/api";
+import { ArrowUpRight, CheckCircle2, AlertCircle, FileText, ChevronRight, Trash2, X } from "lucide-react";
 
 export function CommandCenterScreen() {
   const {
@@ -14,25 +15,58 @@ export function CommandCenterScreen() {
     language,
     userRole,
     deleteDocument,
-    showToast,
     setIsUploadModalOpen,
+    inboxFilter,
+    setInboxFilter,
+    inboxTypeFilter,
+    setInboxTypeFilter,
+    auditLogs,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<"all" | DocumentStatus>("all");
+  const [detailedSelectedDoc, setDetailedSelectedDoc] = useState<DocumentItem | null>(null);
 
-  const selectedDoc = documents.find((d) => d.id === selectedDocumentId) || documents[0];
+  const selectedDocSummary = documents.find((d) => d.id === selectedDocumentId) || documents[0];
+  const selectedDoc =
+    detailedSelectedDoc && detailedSelectedDoc.id === selectedDocSummary?.id
+      ? detailedSelectedDoc
+      : selectedDocSummary;
+
+  useEffect(() => {
+    if (!selectedDocSummary?.id) return;
+    let isMounted = true;
+    api.documents
+      .get(selectedDocSummary.id)
+      .then((full) => {
+        if (isMounted && full) setDetailedSelectedDoc(full);
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, [selectedDocSummary?.id]);
 
   const totalCount = documents.length;
   const needsReviewDocs = documents.filter((d) => d.status === "needs_review");
   const approvedDocs = documents.filter((d) => d.status === "approved");
-  const processingDocs = documents.filter((d) => d.status === "processing");
-  const failedDocs = documents.filter((d) => d.status === "failed");
+  const processingDocs = documents.filter((d) => d.status === "processing" || d.status === "queued");
+  const rejectedDocs = documents.filter((d) => d.status === "rejected" || d.status === "failed");
 
-  const straightThroughRate = totalCount > 0 ? Math.round((approvedDocs.length / totalCount) * 100) : 92;
+  const straightThroughRate = totalCount > 0 ? Math.round((approvedDocs.length / totalCount) * 100) : 0;
 
   const filteredDocuments = documents.filter((d) => {
-    if (activeTab === "all") return true;
-    return d.status === activeTab;
+    if (inboxTypeFilter && d.documentType !== inboxTypeFilter) {
+      if (!(inboxTypeFilter === "commercial_invoice" && d.documentType === "uae_trade_license")) {
+        return false;
+      }
+    }
+    if (inboxFilter === "all") return true;
+    if (inboxFilter === "rejected" || inboxFilter === "failed") {
+      return d.status === "rejected" || d.status === "failed";
+    }
+    if (inboxFilter === "processing") {
+      return d.status === "processing" || d.status === "queued";
+    }
+    return d.status === inboxFilter;
   });
 
   const getStatusBadge = (status: DocumentStatus) => {
@@ -50,6 +84,7 @@ export function CommandCenterScreen() {
           chip: "text-amber-800 bg-amber-50 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800",
         };
       case "processing":
+      case "queued":
         return {
           dot: "bg-blue-500 animate-pulse",
           text: language === "ar" ? "قيد المعالجة" : "Processing",
@@ -64,19 +99,45 @@ export function CommandCenterScreen() {
     }
   };
 
-  const handleOpenReview = (docId: string) => {
+  const handleOpenReview = useCallback((docId: string) => {
     setSelectedDocumentId(docId);
     setCurrentScreen("review");
-  };
+  }, [setCurrentScreen, setSelectedDocumentId]);
+
+  // J / K / Enter keyboard navigation in Inbox
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (filteredDocuments.length === 0) return;
+
+      const idx = filteredDocuments.findIndex((d) => d.id === selectedDoc?.id);
+      if (e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        const nextIdx = idx < filteredDocuments.length - 1 ? idx + 1 : 0;
+        setSelectedDocumentId(filteredDocuments[nextIdx].id);
+      } else if (e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        const prevIdx = idx > 0 ? idx - 1 : filteredDocuments.length - 1;
+        setSelectedDocumentId(filteredDocuments[prevIdx].id);
+      } else if (e.key === "Enter" && selectedDoc?.id) {
+        e.preventDefault();
+        handleOpenReview(selectedDoc.id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filteredDocuments, selectedDoc?.id, setSelectedDocumentId, handleOpenReview]);
 
   const handleDelete = async (docId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (confirm("Are you sure you want to hard delete this document and all extracted data?")) {
       try {
         await deleteDocument(docId);
-        showToast("success", "Document deleted successfully", "تم حذف المستند بنجاح");
-      } catch (err: any) {
-        showToast("error", err.message || "Failed to delete document", "تعذر حذف المستند");
+      } catch {
+        // Error toast already handled in AppContext
       }
     }
   };
@@ -144,19 +205,19 @@ export function CommandCenterScreen() {
         <div className="flex-1 w-full flex flex-col gap-3 min-w-0">
           {/* Filter Bar & Hotkey Hints */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-xl text-sm font-medium">
+            <div className="flex flex-wrap items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-xl text-sm font-medium">
               {[
                 { id: "all", label: "All", count: totalCount },
                 { id: "needs_review", label: "Needs Review", count: needsReviewDocs.length },
                 { id: "approved", label: "Approved", count: approvedDocs.length },
                 { id: "processing", label: "Processing", count: processingDocs.length },
-                { id: "failed", label: "Rejected", count: failedDocs.length },
+                { id: "rejected", label: "Rejected", count: rejectedDocs.length },
               ].map((t) => (
                 <button
                   key={t.id}
-                  onClick={() => setActiveTab(t.id as any)}
+                  onClick={() => setInboxFilter(t.id as any)}
                   className={`px-3.5 py-2 rounded-lg transition flex items-center gap-2 cursor-pointer ${
-                    activeTab === t.id
+                    inboxFilter === t.id || (t.id === "rejected" && inboxFilter === "failed")
                       ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-50 shadow-xs font-semibold"
                       : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
                   }`}
@@ -165,6 +226,17 @@ export function CommandCenterScreen() {
                   <span className="text-xs font-semibold text-zinc-400">{t.count}</span>
                 </button>
               ))}
+              {inboxTypeFilter && (
+                <button
+                  type="button"
+                  onClick={() => setInboxTypeFilter(null)}
+                  className="ml-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                  title="Clear saved view filter"
+                >
+                  <span>{inboxTypeFilter.replace(/_/g, " ")}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
             </div>
 
             <div className="hidden sm:flex items-center gap-2 text-xs sm:text-sm text-zinc-400">
@@ -331,18 +403,41 @@ export function CommandCenterScreen() {
             <div className="flex flex-col gap-2 text-xs">
               <span className="font-semibold text-zinc-500 text-[11px] uppercase tracking-wider">Audit Timeline</span>
               <div className="space-y-1.5 text-[11px] text-zinc-500 font-medium">
-                <div className="flex gap-2">
-                  <span className="text-zinc-400">10:42</span>
-                  <span>Uploaded via sovereign ingest</span>
-                </div>
-                <div className="flex gap-2">
-                  <span className="text-zinc-400">10:43</span>
-                  <span>OCR extracted 7 fields</span>
-                </div>
-                <div className="flex gap-2">
-                  <span className="text-zinc-400">10:44</span>
-                  <span>Rules engine evaluated checks</span>
-                </div>
+                {(() => {
+                  const docLogs = auditLogs
+                    .filter((l) => l.documentId === selectedDoc.id)
+                    .slice(0, 3);
+                  if (docLogs.length > 0) {
+                    return docLogs.map((l) => (
+                      <div key={l.id} className="flex gap-2">
+                        <span className="text-zinc-400 shrink-0">
+                          {l.timestamp ? new Date(l.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "--:--"}
+                        </span>
+                        <span className="truncate">{l.action.replace(/_/g, " ")}</span>
+                      </div>
+                    ));
+                  }
+                  return (
+                    <>
+                      <div className="flex gap-2">
+                        <span className="text-zinc-400 shrink-0">
+                          {selectedDoc.uploadedAt
+                            ? new Date(selectedDoc.uploadedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                            : "--:--"}
+                        </span>
+                        <span>Ingested into sovereign boundary</span>
+                      </div>
+                      <div className="flex gap-2">
+                        <span className="text-zinc-400 shrink-0">
+                          {selectedDoc.processedAt
+                            ? new Date(selectedDoc.processedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                            : "--:--"}
+                        </span>
+                        <span>Status: {selectedDoc.status.replace("_", " ")}</span>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 

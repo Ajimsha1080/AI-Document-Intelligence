@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useApp } from "@/context/AppContext";
 import { ShieldCheck, Lock, Mail, Loader2, ArrowRight, Zap } from "lucide-react";
 import { api } from "@/lib/api";
@@ -28,8 +28,9 @@ export function LoginModal({ isOpen, onClose }: LoginModalProps) {
   const [password, setPassword] = useState(DEMO_PASS);
   const [loading, setLoading] = useState(false);
   const [autoLoginChecked, setAutoLoginChecked] = useState(true);
+  const autoLoginAttemptedRef = useRef(false);
 
-  const executeLogin = async (loginEmail: string, loginPass: string, isAuto = false) => {
+  const executeLogin = useCallback(async (loginEmail: string, loginPass: string, isAuto = false) => {
     setLoading(true);
     try {
       await api.auth.login(loginEmail.trim().toLowerCase(), loginPass);
@@ -48,18 +49,19 @@ export function LoginModal({ isOpen, onClose }: LoginModalProps) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [onClose, refreshAuditLogs, refreshDocuments, setIsAuthenticated, showToast]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem("sanad_auto_login");
       const shouldAuto = saved !== "false";
       setAutoLoginChecked(shouldAuto);
-      if (shouldAuto && !isAuthenticated && !loading) {
+      if (shouldAuto && !isAuthenticated && !loading && !autoLoginAttemptedRef.current) {
+        autoLoginAttemptedRef.current = true;
         executeLogin(DEMO_EMAIL, DEMO_PASS, true);
       }
     }
-  }, [isOpen, isAuthenticated]);
+  }, [isOpen, isAuthenticated, loading, executeLogin]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();

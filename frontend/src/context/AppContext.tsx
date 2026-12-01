@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, ReactNode, useCa
 import { translations, TranslationKey } from "@/lib/translations";
 import {
   DocumentItem,
+  DocumentStatus,
   DocumentTypeSchema,
   AuditLogEntry,
   SystemUser,
@@ -88,11 +89,15 @@ interface AppContextType {
   refreshDocuments: () => Promise<void>;
   updateDocumentField: (docId: string, fieldKey: string, newValue: string) => Promise<void>;
   updateTableRow: (docId: string, rowId: string, field: keyof TableRowItem, value: any) => void;
-  approveDocument: (docId: string, force?: boolean) => Promise<void>;
+  approveDocument: (docId: string, force?: boolean, reason?: string) => Promise<void>;
   rejectDocument: (docId: string) => Promise<void>;
   deleteDocument: (docId: string) => Promise<void>;
   bulkApproveDocuments: (docIds: string[]) => void;
   bulkDeleteDocuments: (docIds: string[]) => void;
+  inboxFilter: "all" | DocumentStatus;
+  setInboxFilter: (status: "all" | DocumentStatus) => void;
+  inboxTypeFilter: string | null;
+  setInboxTypeFilter: (docType: string | null) => void;
 
   // Schemas State
   schemas: DocumentTypeSchema[];
@@ -170,6 +175,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [piiMasked, setPiiMasked] = useState<boolean>(true);
   const [zoomLevel, setZoomLevel] = useState<number>(100);
   const [activePage, setActivePage] = useState<number>(1);
+  const [inboxFilter, setInboxFilter] = useState<"all" | DocumentStatus>("all");
+  const [inboxTypeFilter, setInboxTypeFilter] = useState<string | null>(null);
 
   // Config Collections
   const [schemas, setSchemas] = useState<DocumentTypeSchema[]>(DEFAULT_STANDARD_SCHEMAS);
@@ -437,9 +444,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await api.documents.correctField(docId, fieldKey, newValue);
       await refreshDocuments();
       await refreshAuditLogs();
-      showToast("info", `Field '${fieldKey}' updated and saved!`, `تم تحديث وحفظ الحقل '${fieldKey}'!`);
+      showToast("success", `Updated ${fieldKey}`, `تم تحديث الحقل ${fieldKey}`);
     } catch (err: any) {
+      await refreshDocuments();
       showToast("error", `Failed to save correction: ${err.message}`, "فشل حفظ التعديل على الخادم");
+      throw err;
     }
   };
 
@@ -482,9 +491,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     showToast("success", "Table row updated and total rebalanced!", "تم تحديث بند الجدول وإعادة موازنة المجموع!");
   };
 
-  const approveDocument = async (docId: string, force = false) => {
+  const approveDocument = async (docId: string, force = false, reason?: string) => {
     try {
-      await api.documents.approve(docId, force);
+      await api.documents.approve(docId, force, reason);
       await refreshDocuments();
       await refreshAuditLogs();
       showToast(
@@ -504,12 +513,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await refreshDocuments();
       await refreshAuditLogs();
       showToast(
-        "error",
+        "info",
         `Document marked as rejected.`,
         `تم رفض المستند.`
       );
     } catch (err: any) {
       showToast("error", `Failed to reject document: ${err.message}`, "فشل رفض المستند");
+      throw err;
     }
   };
 
@@ -521,6 +531,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("info", "Document permanently deleted.", "تم حذف المستند نهائياً.");
     } catch (err: any) {
       showToast("error", `Failed to delete document: ${err.message}`, "فشل حذف المستند");
+      throw err;
     }
   };
 
@@ -555,9 +566,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const saved = await api.schemas.save(schema);
       await refreshSchemas();
       await refreshAuditLogs();
-      showToast("info", `Schema '${saved.nameEn}' updated.`, `تم تحديث القالب '${saved.nameAr}'.`);
+      showToast("success", `Schema '${saved.nameEn}' updated.`, `تم تحديث القالب '${saved.nameAr}'.`);
     } catch (err: any) {
       showToast("error", `Failed to update schema: ${err.message}`, "فشل تحديث القالب");
+      throw err;
     }
   };
 
@@ -615,7 +627,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return res.api_key;
     } catch (err: any) {
       showToast("error", `Failed to generate API key: ${err.message}`, "فشل إصدار المفتاح البرمجي");
-      return "";
+      throw err;
     }
   };
 
@@ -627,6 +639,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("info", "API key revoked.", "تم إلغاء تفعيل المفتاح البرمجي.");
     } catch (err: any) {
       showToast("error", `Failed to revoke key: ${err.message}`, "فشل إلغاء المفتاح");
+      throw err;
     }
   };
 
@@ -638,6 +651,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast("success", `Retention set to ${days} days`, `تم تعيين مدة الاحتفاظ إلى ${days} يوماً`);
     } catch (err: any) {
       showToast("error", `Failed to update retention: ${err.message}`, "فشل تحديث سياسة الاحتفاظ");
+      throw err;
     }
   };
 
@@ -654,6 +668,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       );
     } catch (err: any) {
       showToast("error", `Retention sweep failed: ${err.message}`, "فشل تنفيذ مسح الاحتفاظ");
+      throw err;
     }
   };
 
@@ -669,6 +684,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return res;
     } catch (err: any) {
       showToast("error", `Webhook test error: ${err.message}`, "خطأ أثناء اختبار الويب هوك");
+      throw err;
     }
   };
 
@@ -724,6 +740,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         deleteDocument,
         bulkApproveDocuments,
         bulkDeleteDocuments,
+        inboxFilter,
+        setInboxFilter,
+        inboxTypeFilter,
+        setInboxTypeFilter,
 
         schemas,
         refreshSchemas,

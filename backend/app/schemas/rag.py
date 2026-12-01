@@ -9,6 +9,7 @@ class RAGQueryRequest(BaseModel):
 class RAGCitation(BaseModel):
     chunk_id: str
     document_id: Optional[str] = None
+    document_name: Optional[str] = None
     page: int = 1
     bounding_box: Optional[Dict[str, Any]] = None
     snippet: str

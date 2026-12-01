@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useApp } from "@/context/AppContext";
 import { DocumentTypeSchema, SchemaFieldDefinition } from "@/types";
 import { Plus, Trash2, Save } from "lucide-react";
 
 export function SchemasScreen() {
-  const { schemas, updateSchema, userRole, showToast } = useApp();
+  const { schemas, updateSchema, userRole } = useApp();
   const [selectedSchemaId, setSelectedSchemaId] = useState<string>(schemas[0]?.id || "");
   const [activeTab, setActiveTab] = useState<"fields" | "rules">("fields");
 
@@ -18,6 +18,15 @@ export function SchemasScreen() {
   const [newFieldNameEn, setNewFieldNameEn] = useState("");
   const [newFieldNameAr, setNewFieldNameAr] = useState("");
   const [newFieldType, setNewFieldType] = useState<any>("string");
+
+  // Keep selectedSchemaId & schemaFields in sync when schemas load from API
+  useEffect(() => {
+    if (!currentSchema) return;
+    if (!selectedSchemaId && currentSchema.id) {
+      setSelectedSchemaId(currentSchema.id);
+    }
+    setSchemaFields(currentSchema.fields || []);
+  }, [currentSchema, selectedSchemaId]);
 
   const handleSelectSchema = (s: DocumentTypeSchema) => {
     setSelectedSchemaId(s.id);
@@ -57,9 +66,8 @@ export function SchemasScreen() {
         fields: schemaFields,
       };
       await updateSchema(updated);
-      showToast("success", "Schema updated successfully", "تم حفظ المخطط بنجاح");
-    } catch (err: any) {
-      showToast("error", err.message || "Failed to update schema", "تعذر حفظ المخطط");
+    } catch {
+      // Toast notification already handled by updateSchema in AppContext
     }
   };
 

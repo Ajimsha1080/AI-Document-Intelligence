@@ -323,10 +323,10 @@ export interface ApiAdapter {
   documents: {
     list: (params?: { status?: string; limit?: number; offset?: number }) => Promise<DocumentItem[]>;
     get: (id: string) => Promise<DocumentItem>;
-    getFileBlobUrl: (id: string) => Promise<string>;
+    getFileBlobUrl: (id: string, page?: number) => Promise<string>;
     upload: (file: File, docType?: string, onProgress?: (p: number) => void) => Promise<DocumentItem>;
     correctField: (id: string, fieldName: string, correctedValue: string, reason?: string) => Promise<ExtractedField>;
-    approve: (id: string, force?: boolean) => Promise<{ status: string; webhook?: any }>;
+    approve: (id: string, force?: boolean, reason?: string) => Promise<{ status: string; webhook?: any }>;
     reject: (id: string, reason?: string) => Promise<{ status: string }>;
     delete: (id: string) => Promise<void>;
     export: (id: string, format: "json" | "csv", maskPii: boolean) => Promise<any>;
@@ -449,8 +449,8 @@ export const api: ApiAdapter = {
       return mapBackendDocumentToItem(data);
     },
 
-    async getFileBlobUrl(id: string): Promise<string> {
-      let res = await authFetch(`${API_BASE}/api/v1/documents/${id}/preview`);
+    async getFileBlobUrl(id: string, page = 1): Promise<string> {
+      let res = await authFetch(`${API_BASE}/api/v1/documents/${id}/preview?page=${page}`);
       if (!res.ok) {
         res = await authFetch(`${API_BASE}/api/v1/documents/${id}/file`);
       }
@@ -555,8 +555,12 @@ export const api: ApiAdapter = {
       };
     },
 
-    async approve(id, force = false) {
-      const url = force ? `${API_BASE}/api/v1/documents/${id}/approve?force=true` : `${API_BASE}/api/v1/documents/${id}/approve`;
+    async approve(id, force = false, reason?: string) {
+      const q = new URLSearchParams();
+      if (force) q.set("force", "true");
+      if (reason && reason.trim()) q.set("reason", reason.trim());
+      const qs = q.toString();
+      const url = qs ? `${API_BASE}/api/v1/documents/${id}/approve?${qs}` : `${API_BASE}/api/v1/documents/${id}/approve`;
       const res = await authFetch(url, {
         method: "POST",
       });
