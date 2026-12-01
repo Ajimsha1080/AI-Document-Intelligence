@@ -71,7 +71,12 @@ class StorageService:
                     region_name=settings.S3_REGION,
                     config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, connect_timeout=2, retries={"max_attempts": 2}),
                 )
-                client.head_bucket(Bucket=settings.S3_BUCKET_NAME)
+                try:
+                    client.head_bucket(Bucket=settings.S3_BUCKET_NAME)
+                except client.exceptions.ClientError as e:
+                    if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 404:
+                        raise
+                    client.create_bucket(Bucket=settings.S3_BUCKET_NAME)
                 self._s3_client = client
                 self._s3_initialized = True
                 logger.info(f"S3 Object Storage connected: {settings.S3_ENDPOINT_URL}/{settings.S3_BUCKET_NAME}")

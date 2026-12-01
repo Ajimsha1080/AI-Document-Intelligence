@@ -17,8 +17,8 @@ DEFAULT_SECRET_KEY = "CHANGE_THIS_IN_PRODUCTION_generate_with_openssl_rand_hex_3
 # Published in earlier revisions of this repository. Kept only so it can be refused or rotated.
 LEAKED_ADMIN_PASSWORD = "AdminSecurePass2026!"
 PLACEHOLDER_MARKERS = ("change_this", "your_", "_here", "example", "placeholder")
-DEFAULT_S3_ACCESS_KEY = "minioadmin"
-DEFAULT_S3_SECRET_KEY = "minioadmin"
+DEFAULT_S3_ACCESS_KEY = "docsmvp_dev"
+DEFAULT_S3_SECRET_KEY = "docsmvp_dev_secret"
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "UAE Document Intelligence Platform"
@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     S3_SECRET_KEY: str = DEFAULT_S3_SECRET_KEY
     S3_BUCKET_NAME: str = "uae-documents"
     S3_REGION: str = "uae-central"
-    # "AES256" or "aws:kms". Leave empty for MinIO without a KMS, which rejects the header.
+    # "AES256" or "aws:kms". Leave empty for a server without a KMS, which rejects the header.
     S3_SERVER_SIDE_ENCRYPTION: Optional[str] = None
 
     # Webhooks: off unless enabled AND the target host is allowlisted
@@ -190,8 +190,8 @@ class Settings(BaseSettings):
                 violations.append("DEMO_MODE must be false in production (it grants passwordless access)")
             if self.DEFAULT_ADMIN_PASSWORD == LEAKED_ADMIN_PASSWORD:
                 violations.append("DEFAULT_ADMIN_PASSWORD is a publicly known password")
-            if self.S3_ACCESS_KEY == DEFAULT_S3_ACCESS_KEY or self.S3_SECRET_KEY == DEFAULT_S3_SECRET_KEY:
-                violations.append("S3_ACCESS_KEY / S3_SECRET_KEY are using default 'minioadmin' credentials")
+            if self.S3_ACCESS_KEY in (DEFAULT_S3_ACCESS_KEY, "minioadmin") or self.S3_SECRET_KEY in (DEFAULT_S3_SECRET_KEY, "minioadmin"):
+                violations.append("S3_ACCESS_KEY / S3_SECRET_KEY are using default credentials")
             if "sqlite" in self.DATABASE_URL.lower():
                 violations.append("DATABASE_URL is using SQLite instead of production PostgreSQL with pgvector")
             elif "postgres:postgres" in self.DATABASE_URL.lower():

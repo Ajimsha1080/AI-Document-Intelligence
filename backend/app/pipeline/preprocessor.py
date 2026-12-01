@@ -19,7 +19,7 @@ class ImagePreprocessor:
     """
 
     @classmethod
-    def preprocess_image(cls, content: bytes) -> Tuple[bytes, Dict[str, Any]]:
+    def preprocess_image(cls, content: bytes, detect_orientation: bool = True) -> Tuple[bytes, Dict[str, Any]]:
         """Returns (processed_png_bytes, metadata). Non-images are returned unchanged."""
         meta: Dict[str, Any] = {
             "rotated_degrees": 0,
@@ -58,7 +58,7 @@ class ImagePreprocessor:
             img = img.convert("RGB")
 
         # 2. Quarter turns, only when Tesseract OSD is explicit about it
-        quarter = cls._osd_rotation(img)
+        quarter = cls._osd_rotation(img) if detect_orientation else 0
         if quarter:
             img = cls._rotate(img, 360 - quarter, meta)
             meta["rotated_degrees"] = quarter
@@ -113,6 +113,23 @@ class ImagePreprocessor:
         img = img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
         meta["transforms"].append((float(angle), before, img.size))
         return img
+
+    @staticmethod
+    def flatten_lighting(img: Image.Image) -> Image.Image:
+        """Divides the page by its own background (local maximum, smoothed). Returns grayscale as RGB."""
+        gray = img.convert("L")
+        small = gray.resize((max(1, gray.width // 4), max(1, gray.height // 4)), Image.Resampling.BILINEAR)
+        background = small.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.BoxBlur(12))
+        background = background.resize(gray.size, Image.Resampling.BILINEAR)
+        # Dark areas (photos, reversed headings) are left alone instead of being stretched to noise
+        base = np.maximum(np.asarray(background, dtype=np.float32), 90)
+        flat = np.clip(np.asarray(gray, dtype=np.float32) / base * 255, 0, 255).astype(np.uint8)
+        return Image.fromarray(flat).convert("RGB")
+
+    @classmethod
+    def smooth(cls, img: Image.Image) -> Image.Image:
+        """A shadow-free copy with specks and compression noise removed."""
+        return cls.flatten_lighting(img.filter(ImageFilter.MedianFilter(5)))
 
     @staticmethod
     def _is_noisy(img: Image.Image) -> bool:

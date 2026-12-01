@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.services.cross_script import name_variants, same_name
 from app.services.rag.arabic_normalizer import normalize_arabic_text
 from app.services.rag.prompt_guard import check_prompt_injection
 from app.services.rag.providers import (
@@ -123,7 +124,8 @@ class HybridRetriever:
             embedding = ch.embedding or []
             norm_chunk = ch.chunk_text_normalized or normalize_arabic_text(ch.chunk_text)
             words = {w.strip("?.,!؟،:;\"'()") for w in norm_chunk.split()}
-            lexical = len(terms & words) / max(1, len(terms))
+            hits = sum(1 for t in terms if t in words or any(same_name(v, w) for v in name_variants(t) for w in words))
+            lexical = hits / max(1, len(terms))
             if norm_query and norm_query in norm_chunk:
                 lexical += 0.5
             items.append({

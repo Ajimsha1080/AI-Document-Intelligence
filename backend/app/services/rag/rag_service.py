@@ -4,8 +4,9 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import BIRTH_DATE_KEYS, PERSON_NAME_KEYS, mask_known_values, mask_pii_text
+from app.core.security import BIRTH_DATE_KEYS, PERSON_NAME_KEYS, mask_known_values, mask_pii_text, public_file_name
 from app.models.document import Document, ExtractedField
+from app.services.rag.catalog import answer_catalog
 from app.services.rag.prompt_guard import check_prompt_injection, sanitize_untrusted_text
 from app.services.rag.providers import get_default_generator_provider
 from app.services.rag.query_router import names_subject, route_and_lookup_structured_field, subject_tokens
@@ -59,6 +60,7 @@ class SovereignRAGService:
         top_k: int = 5,
         history: Optional[List[str]] = None,
         mask: bool = False,
+        hide_names: bool = False,
     ) -> Dict[str, Any]:
         """
         Everything before text generation. Returns either a finished answer under "result",
@@ -78,8 +80,19 @@ class SovereignRAGService:
         previous = history[-1] if history else ""
         clean_query = sanitize_untrusted_text(query)
 
+        if not document_id:
+            catalog = await answer_catalog(db, tenant_id, clean_query, mask=mask, hide_names=hide_names)
+            if catalog:
+                result = self._result(
+                    query, catalog["answer"], catalog["answer_ar"], "document_list",
+                    confidence=1.0, citations=catalog["citations"],
+                )
+                result["generator"] = "structured_fields"
+                return {"result": result}
+
         handled, structured = await route_and_lookup_structured_field(
-            db=db, tenant_id=tenant_id, query=clean_query, document_id=document_id, mask=mask, context=previous
+            db=db, tenant_id=tenant_id, query=clean_query, document_id=document_id, mask=mask, context=previous,
+            hide_names=hide_names,
         )
         if handled and structured:
             result = self._result(
@@ -117,6 +130,8 @@ class SovereignRAGService:
             ).all()
         )
         masker = await build_masker(db, tenant_id, doc_ids, mask)
+        if hide_names:
+            names = {did: public_file_name(did, name) for did, name in names.items()}
         citations = [
             {
                 "chunk_id": c["id"],
@@ -147,8 +162,9 @@ class SovereignRAGService:
         top_k: int = 5,
         history: Optional[List[str]] = None,
         mask: bool = False,
+        hide_names: bool = False,
     ) -> Dict[str, Any]:
-        prepared = await self.prepare(db, tenant_id, query, document_id, top_k, history, mask)
+        prepared = await self.prepare(db, tenant_id, query, document_id, top_k, history, mask, hide_names)
         if "result" in prepared:
             return prepared["result"]
 

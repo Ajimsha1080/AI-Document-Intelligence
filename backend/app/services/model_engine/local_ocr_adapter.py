@@ -23,6 +23,7 @@ from app.services.model_engine.field_extraction import (
     normalize_specs,
 )
 from app.pipeline.emirates_id_parser import normalize_arabic_digits, validate_emirates_id_number
+from app.services.cross_script import names_agree
 from app.services.document_text_extractor import (
     PDFIUM_LOCK,
     TEXT_PAGE_HEIGHT,
@@ -33,6 +34,9 @@ from app.services.document_text_extractor import (
 )
 
 logger = logging.getLogger("local_ocr_adapter")
+
+# One thread per page is faster than Tesseract's own threading, which mostly spins
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 MAX_CHARS_PER_PDF_PAGE = 30000
 # Invisible direction marks Tesseract adds around Arabic words
@@ -52,6 +56,7 @@ class LocalOCRAdapter(BaseModelProvider):
         self._cache: Dict[str, Tuple[List[Dict[str, Any]], List[DocumentPageLayout], str]] = {}
         # Pages that needed OCR but were beyond MAX_OCR_PAGES in the last document
         self.skipped_ocr_pages = 0
+        self.mean_confidence = 0.0
         # First scanned pages, kept for the English-only second pass
         self._ocr_images: Dict[int, Image.Image] = {}
 
@@ -177,6 +182,29 @@ class LocalOCRAdapter(BaseModelProvider):
             blocks=[{"text": t["text"], "box": t["box"]} for t in tokens],
         )
 
+    @staticmethod
+    def _confident_words(tokens) -> int:
+        return sum(1 for t in tokens if t["conf"] >= 0.8 and len(t["text"]) >= 3)
+
+    def prepare_image(self, content: bytes) -> Tuple[bytes, Dict[str, Any]]:
+        """
+        Cleans a single image for OCR. Orientation detection is as slow as OCR itself, so it only runs
+        when the page cannot be read as it is.
+        """
+        from app.pipeline.preprocessor import ImagePreprocessor
+        processed, meta = ImagePreprocessor.preprocess_image(content, detect_orientation=False)
+        if not meta["original_width"] or not self.is_available():
+            return processed, meta
+        tokens, _, _ = self._get_document_tokens_and_pages(processed)
+        good = self._confident_words(tokens)
+        if good >= 10 and good >= 0.4 * sum(1 for t in tokens if len(t["text"]) >= 3):
+            return processed, meta
+        turned, turned_meta = ImagePreprocessor.preprocess_image(content, detect_orientation=True)
+        if not turned_meta["rotated_degrees"]:
+            return processed, meta
+        self._cache.clear()
+        return turned, turned_meta
+
     def _get_document_tokens_and_pages(
         self,
         document_bytes: bytes,
@@ -227,7 +255,7 @@ class LocalOCRAdapter(BaseModelProvider):
                                 self.skipped_ocr_pages += 1
                         page.close()
                     if image is not None:
-                        p_tokens = self._ocr_image(image, page_number)
+                        p_tokens, image = self._ocr_best(image, page_number)
                         if len(self._ocr_images) < 3:
                             self._ocr_images[page_number] = image
                         width, height = image.size
@@ -262,7 +290,7 @@ class LocalOCRAdapter(BaseModelProvider):
                                     extra = {k: t[k] for k in ("ocr", "line_num", "par_num", "block_num")}
                                     p_tokens[i] = self._token(t["text"], x, y, bw, bh, t["conf"], frame_idx + 1, True, **extra)
                             else:
-                                p_tokens = self._ocr_image(frame, frame_idx + 1)
+                                p_tokens, frame = self._ocr_best(frame, frame_idx + 1)
                                 self._ocr_images[frame_idx + 1] = frame
                         else:
                             self.skipped_ocr_pages += 1
@@ -272,9 +300,21 @@ class LocalOCRAdapter(BaseModelProvider):
         if not pages:
             pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
 
+        self.mean_confidence = sum(t["conf"] for t in all_tokens) / len(all_tokens) if all_tokens else 0.0
         full_text = " ".join(t["text"] for t in all_tokens)
         self._cache[doc_hash] = (all_tokens, pages, full_text)
         return all_tokens, pages, full_text
+
+    def _ocr_best(self, image: Image.Image, page_number: int) -> Tuple[List[Dict[str, Any]], Image.Image]:
+        """Reads a page; if hardly anything is legible, evens out shadows and reads it again."""
+        from app.pipeline.preprocessor import ImagePreprocessor
+        tokens = self._ocr_image(image, page_number)
+        good = self._confident_words(tokens)
+        if good >= 12:
+            return tokens, image
+        flat = ImagePreprocessor.flatten_lighting(image)
+        flat_tokens = self._ocr_image(flat, page_number)
+        return (flat_tokens, flat) if self._confident_words(flat_tokens) > good else (tokens, image)
 
     def _can_process_without_ocr(self, document_bytes: bytes) -> bool:
         if document_bytes.startswith(b"%PDF"):
@@ -378,6 +418,10 @@ class LocalOCRAdapter(BaseModelProvider):
         else:
             fields = extract_by_labels(specs, tokens)
         fields = self._fill_from_english_pass(document_type_code, specs, fields)
+        fields = self._rescue_pass(document_type_code, specs, fields)
+        if document_type_code == "emirates_id":
+            fields = self._recheck_arabic_name(specs, fields)
+        fields = [self._distrust_mixed_script(f) for f in fields]
 
         found = [f for f in fields if f.value is not None]
         overall = sum(f.confidence for f in found) / len(found) if found else 0.0
@@ -397,6 +441,8 @@ class LocalOCRAdapter(BaseModelProvider):
         def needs_retry(f) -> bool:
             if f.field_name.endswith("_ar"):
                 return False
+            if self._is_mixed_script(f):
+                return True
             if f.field_name == "id_number" and f.value:
                 return not validate_emirates_id_number(f.value)[0]
             if f.field_name == "trn" and f.value:
@@ -405,14 +451,7 @@ class LocalOCRAdapter(BaseModelProvider):
 
         if not self._ocr_images or not any(needs_retry(f) for f in fields):
             return fields
-        tokens = []
-        for page_number, image in self._ocr_images.items():
-            tokens.extend(self._ocr_image(image, page_number, lang="eng"))
-        if document_type_code == "emirates_id":
-            second = extract_emirates_id(specs, tokens)
-        else:
-            second = extract_by_labels(specs, tokens)
-        by_key = {f.field_name: f for f in second}
+        by_key = self._reread(document_type_code, specs, lambda image: image, "eng")
 
         merged = []
         for f in fields:
@@ -422,10 +461,85 @@ class LocalOCRAdapter(BaseModelProvider):
                     s["key"] == f.field_name and s.get("data_type") in ("date", "number", "currency") for s in specs
                 )
                 # Free text next to unread Arabic is unreliable: require solid confidence
-                if (typed or alt.confidence >= 0.8) and (f.value is None or not needs_retry(alt)):
+                if self._is_mixed_script(f):
+                    # Only as a correction of what the first pass read, never as new text
+                    run = self._latin_tail(f.value)
+                    if alt.confidence >= 0.8 and run and alt.value.endswith(run):
+                        f = alt
+                elif (typed or alt.confidence >= 0.8) and (f.value is None or not needs_retry(alt)):
                     f = alt
             merged.append(f)
         return merged
+
+    def _reread(self, document_type_code, specs, transform, lang: str) -> Dict[str, Any]:
+        """Fields read from the first scanned pages after an image transform."""
+        tokens = []
+        for page_number, image in self._ocr_images.items():
+            tokens.extend(self._ocr_image(transform(image), page_number, lang=lang))
+        if document_type_code == "emirates_id":
+            found = extract_emirates_id(specs, tokens)
+        else:
+            found = extract_by_labels(specs, tokens)
+        return {f.field_name: f for f in found}
+
+    @staticmethod
+    def _is_mixed_script(f) -> bool:
+        return bool(
+            f.value and not f.field_name.endswith("_ar")
+            and re.search(r"[\u0621-\u064a]", f.value) and re.search(r"[A-Za-z]{2}", f.value)
+        )
+
+    @staticmethod
+    def _latin_tail(value: str) -> str:
+        """The text after the last Arabic word."""
+        return re.split(r"[\u0621-\u064a]\S*\s*", value)[-1].strip()
+
+    def _distrust_mixed_script(self, f):
+        """A stray Arabic word inside an English value is a misread label or letter: always for a reviewer."""
+        if self._is_mixed_script(f):
+            tail = self._latin_tail(f.value)
+            # Label remains in front of the value
+            if len(tail.split()) >= 4:
+                f.value = tail
+            f.confidence = min(f.confidence, 0.6)
+        return f
+
+    def _rescue_pass(self, document_type_code, specs, fields):
+        """Fills fields that are still missing, or fail their own check digits, from a shadow-free, smoothed copy."""
+        def broken(f) -> bool:
+            if f.field_name == "id_number":
+                return not f.value or not validate_emirates_id_number(f.value)[0]
+            if f.field_name == "trn":
+                return not f.value or re.fullmatch(r"100\d{12}", f.value) is None
+            return f.value is None
+
+        required = {"id_number", "full_name_en", "full_name_ar", "date_of_birth", "expiry_date", "sex", "nationality_en"}
+        keys = required if document_type_code == "emirates_id" else {s["key"] for s in specs}
+        # Custom types often have optional fields: only a mostly unread document is worth another pass
+        standard = document_type_code in ("emirates_id", "uae_trade_license", "commercial_invoice")
+        missing = [f for f in fields if f.field_name in keys and broken(f)]
+        if not self._ocr_images or not missing or (not standard and len(missing) <= len(keys) / 2):
+            return fields
+        from app.pipeline.preprocessor import ImagePreprocessor
+        by_key = self._reread(document_type_code, specs, ImagePreprocessor.smooth, "ara+eng")
+        for i, f in enumerate(fields):
+            alt = by_key.get(f.field_name)
+            if f.field_name in keys and broken(f) and alt and not broken(alt) and alt.confidence >= 0.5:
+                fields[i] = alt
+        return fields
+
+    def _recheck_arabic_name(self, specs, fields):
+        """If the two names on an identity card do not agree, reads the Arabic one again on its own."""
+        by_key = {f.field_name: f for f in fields}
+        latin, arabic = by_key.get("full_name_en"), by_key.get("full_name_ar")
+        if not self._ocr_images or not latin or not arabic or not latin.value or names_agree(latin.value, arabic.value):
+            return fields
+        from app.pipeline.preprocessor import ImagePreprocessor
+        for transform in (lambda image: image, ImagePreprocessor.smooth):
+            alt = self._reread("emirates_id", specs, transform, "ara").get("full_name_ar")
+            if alt and names_agree(latin.value, alt.value):
+                return [alt if f.field_name == "full_name_ar" else f for f in fields]
+        return fields
 
     def _ocr_image(self, img: Image.Image, page_number: int, lang: str = "ara+eng") -> List[Dict[str, Any]]:
         """OCR word tokens with boxes via Tesseract."""

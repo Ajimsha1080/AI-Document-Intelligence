@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.file_validator import validate_file_size, validate_magic_bytes
 from app.core.rbac import Permission, must_mask_pii
-from app.core.security import mask_pii_value
+from app.core.security import mask_pii_value, public_file_name
 from app.api.deps import require_permission, require_stream_permission, AuthenticatedActor
 from app.models.audit import AuditLog
 from app.models.base import generate_uuid
@@ -101,6 +101,18 @@ async def _read_file(doc: Document) -> bytes:
         return await run_in_threadpool(storage_service.get_document_bytes, doc.storage_path)
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The stored file is missing")
+
+
+def _shown_name(actor: AuthenticatedActor, doc: Document) -> str:
+    return public_file_name(doc.id, doc.file_name) if must_mask_pii(actor.role) else doc.file_name
+
+
+def _shown_event(actor: AuthenticatedActor, event: dict) -> dict:
+    details = event.get("details")
+    if must_mask_pii(actor.role) and isinstance(details, dict) and "file_name" in details:
+        name = public_file_name(event.get("document_id", ""), str(details["file_name"]))
+        return {**event, "details": {**details, "file_name": name}}
+    return event
 
 
 def _require_unmasked(actor: AuthenticatedActor) -> None:
@@ -298,7 +310,7 @@ async def list_documents(
                 tenant_id=d.tenant_id,
                 document_type_id=d.document_type_id,
                 document_type_code=code,
-                file_name=d.file_name,
+                file_name=_shown_name(actor, d),
                 file_size=d.file_size,
                 mime_type=d.mime_type,
                 status=d.status,
@@ -367,7 +379,7 @@ async def stream_tenant_events(
             async for evt in event_bus.subscribe_tenant(actor.tenant_id):
                 if await request.is_disconnected():
                     break
-                data = json.dumps(evt, ensure_ascii=False)
+                data = json.dumps(_shown_event(actor, evt), ensure_ascii=False)
                 yield f"data: {data}\n\n"
         except asyncio.CancelledError:
             pass
@@ -454,7 +466,7 @@ async def get_document(
         tenant_id=doc.tenant_id,
         document_type_id=doc.document_type_id,
         document_type_code=doc_type_code,
-        file_name=doc.file_name,
+        file_name=_shown_name(actor, doc),
         file_size=doc.file_size,
         mime_type=doc.mime_type,
         status=doc.status,
@@ -903,7 +915,7 @@ async def export_document_data(
     return Response(
         content=json.dumps({
             "document_id": doc.id,
-            "file_name": doc.file_name,
+            "file_name": public_file_name(doc.id, doc.file_name) if should_mask else doc.file_name,
             "status": doc.status,
             "confidence_score": doc.confidence_score,
             "pii_masked": should_mask,
@@ -934,7 +946,7 @@ async def stream_document_events(
             async for evt in event_bus.subscribe_document(actor.tenant_id, id):
                 if await request.is_disconnected():
                     break
-                data = json.dumps(evt, ensure_ascii=False)
+                data = json.dumps(_shown_event(actor, evt), ensure_ascii=False)
                 yield f"data: {data}\n\n"
         except asyncio.CancelledError:
             pass

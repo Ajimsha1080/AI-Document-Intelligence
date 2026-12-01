@@ -5,6 +5,7 @@ from app.schemas.document_type import normalize_rule
 from app.services.model_engine.base import ExtractedFieldData
 from app.pipeline.emirates_id_parser import validate_emirates_id_number, parse_date_string, normalize_arabic_digits
 from app.core.security import mask_pii_value
+from app.services.cross_script import names_agree
 
 BASELINE_RULES = {
     "emirates_id": [
@@ -14,6 +15,47 @@ BASELINE_RULES = {
     "uae_trade_license": [{"rule": "not_expired", "field": "expiry_date"}],
     "commercial_invoice": [{"rule": "valid_trn_format", "field": "trn"}],
 }
+
+def _cross_checks(code: str, fields: Dict[str, ExtractedFieldData]) -> List[Dict[str, Any]]:
+    """
+    Compares values that must agree with each other. OCR can be confident and wrong, so a disagreement
+    sends the document to a reviewer instead of approving it.
+    """
+    def value(*keys: str) -> Optional[str]:
+        return next((fields[k].value for k in keys if k in fields and fields[k].value), None)
+
+    out: List[Dict[str, Any]] = []
+
+    def add(rule: str, field: str, passed: bool, good: str, bad: str) -> None:
+        out.append({
+            "rule_name": rule, "field_name": field, "passed": passed,
+            "severity": "info" if passed else "warning", "message": good if passed else bad,
+        })
+
+    if code == "emirates_id":
+        latin, arabic = value("full_name_en", "name_en"), value("full_name_ar", "name_ar")
+        if latin and arabic:
+            add("NAMES_AGREE", "full_name_ar", names_agree(latin, arabic),
+                "The Arabic and English names agree.",
+                "The Arabic and English names may differ. Please compare them with the card.")
+        number, born = value("id_number"), value("date_of_birth")
+        digits = re.sub(r"\D", "", normalize_arabic_digits(number or ""))
+        parsed = parse_date_string(born) if born else None
+        if len(digits) == 15 and parsed:
+            add("ID_BIRTH_YEAR_AGREE", "id_number", digits[3:7] == parsed[:4],
+                "The ID number and the date of birth agree.",
+                "The year in the ID number differs from the date of birth.")
+    elif code == "commercial_invoice":
+        try:
+            total, vat = float(value("total_amount") or ""), float(value("vat_amount") or "")
+        except ValueError:
+            return out
+        # 5% of the net amount, whether the printed total includes VAT or not; zero-rated invoices carry none
+        expected = (total * 0.05, total * 5 / 105)
+        add("VAT_AMOUNT_AGREES", "vat_amount", vat == 0 or any(abs(vat - e) <= max(0.05, e * 0.01) for e in expected),
+            "The VAT amount fits the total.", "The VAT amount does not fit the total at 5%.")
+    return out
+
 
 def run_validation_rules(
     document_type_code: str,
@@ -188,6 +230,8 @@ def run_validation_rules(
                         })
                 except Exception:
                     pass
+
+    results.extend(_cross_checks(document_type_code, field_map))
 
     for rule_spec in rules_to_run:
         rule_type = rule_spec.get("rule")

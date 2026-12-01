@@ -71,6 +71,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Startup seeding error: {e}")
 
+    # Load the language model in the background so the first question is not slow
+    from app.services.rag.rag_service import rag_service
+    warm_up_task = asyncio.create_task(rag_service.generator.warm_up()) if hasattr(rag_service.generator, "warm_up") else None
+
     # Start redis.asyncio subscriber on "tenant:*:events" feeding event_bus SSE queues
     redis_listener_task = None
     try:
@@ -109,6 +113,9 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Could not initialize Redis event subscriber: {exc}")
 
     yield
+
+    if warm_up_task:
+        warm_up_task.cancel()
 
     if redis_listener_task and not redis_listener_task.done():
         redis_listener_task.cancel()

@@ -47,7 +47,7 @@ flowchart TD
         subgraph StorageLayer ["Data & Storage Layer (Encrypted at Rest)"]
             POSTGRES[("PostgreSQL 16 + pgvector\n- Query-Level Tenant Isolation\n- Immutable Audit Logs\n- Configurable Document Schemas")]
             REDIS[("Redis 7 (In-Country)\n- Async Queue & Cache")]
-            MINIO[("S3-Compatible Object Store (MinIO/Local S3)\n- Encrypted Document Blobs & Pages")]
+            MINIO[("S3-Compatible Object Store (SeaweedFS/Local disk)\n- Encrypted Document Blobs & Pages")]
         end
     end
 

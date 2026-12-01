@@ -621,3 +621,88 @@ async def test_migrations_match_models_and_protect_audit(tmp_path):
             con.execute(sql)
     con.close()
     assert _alembic(tmp_path, "downgrade", "base").returncode == 0
+
+
+# --- names across scripts, collection questions, masking of file names ---
+
+async def test_names_across_scripts():
+    from app.services.cross_script import names_agree, same_name
+    assert same_name("بركة", "Barakah") and same_name("سالم", "Salem") and same_name("فاطمة", "FATIMA")
+    assert not same_name("سلمى", "Salem")  # Salma is not Salem
+    assert not same_name("زايد", "Zayed")  # too few consonants to be sure
+    assert names_agree("ADEL KARIM MAHMOUD ALKHOORI", "عادل كريم محمود الخوري")
+    assert not names_agree("ADEL KARIM MAHMOUD ALKHOORI", "كريم محمود الخوري")
+    assert not names_agree("SHAIKHA OMAR KHALIFA ALSUWAIDI", "شيخة عمر خليفة السويدم")
+
+
+def _field(key, value):
+    from app.services.model_engine.base import ExtractedFieldData
+    return ExtractedFieldData(field_name=key, value=value, raw_value=value, confidence=0.95)
+
+
+async def test_cross_checks_stop_automatic_approval():
+    from app.pipeline.validator import run_validation_rules
+    bad = run_validation_rules("emirates_id", [
+        _field("id_number", "784-1988-1234567-0"), _field("full_name_en", "ADEL KARIM ALKHOORI"),
+        _field("full_name_ar", "كريم الخوري"), _field("date_of_birth", "1990-01-01"),
+    ])
+    failed = {r["rule_name"] for r in bad if not r["passed"]}
+    assert {"NAMES_AGREE", "ID_BIRTH_YEAR_AGREE"} <= failed
+    for total, vat, ok in (("14500.00", "725.00", True), ("15225.00", "725.00", True), ("3800.00", "2690.00", False), ("900", "0", True)):
+        rules = run_validation_rules("commercial_invoice", [_field("total_amount", total), _field("vat_amount", vat)])
+        assert next(r["passed"] for r in rules if r["rule_name"] == "VAT_AMOUNT_AGREES") is ok
+
+
+CONTRACT = ("SERVICE AGREEMENT between Falcon Cooling Systems and Marina Heights Tower. The provider shall maintain "
+            "twelve rooftop chillers every quarter. Either party may terminate by giving sixty days written notice.").encode()
+
+
+async def _plain_contract(api, name="contract of Salem Alshamsi.txt"):
+    from app.worker.tasks import process_document_pipeline
+    doc_id = (await api.upload(api.admin, name, CONTRACT)).json()["id"]
+    async with api.Session() as db:
+        await process_document_pipeline(doc_id, settings.DEFAULT_TENANT_ID, db)
+    return doc_id
+
+
+async def test_plain_documents_need_a_person_but_no_override(api):
+    doc_id = await _plain_contract(api)
+    doc = (await api.client.get(f"/api/v1/documents/{doc_id}", headers=api.admin)).json()
+    assert doc["status"] == "needs_review"
+    assert [v["severity"] for v in doc["validation_results"] if not v["passed"]] == ["warning"]
+    reviewer = await api.user("reviewer")
+    assert (await api.client.post(f"/api/v1/documents/{doc_id}/approve", headers=reviewer)).status_code == 200
+
+
+async def test_unreadable_document_still_needs_an_override(api):
+    from app.worker.tasks import process_document_pipeline
+    doc_id = (await api.upload(api.admin, "s.txt", b"abc def")).json()["id"]
+    async with api.Session() as db:
+        await process_document_pipeline(doc_id, settings.DEFAULT_TENANT_ID, db)
+    assert (await api.client.post(f"/api/v1/documents/{doc_id}/approve", headers=api.admin)).status_code == 409
+
+
+async def test_collection_questions(api):
+    await _seed_people(api)
+    answer = await _ask(api, "List all my documents")
+    assert answer["mode"] == "document_list" and answer["citations"]
+    assert (await _ask(api, "How many invoices do I have?"))["mode"] == "document_list"
+    assert "معتمدة" in (await _ask(api, "اعرض جميع المستندات"))["answer_ar"]
+    assert (await _ask(api, "Summarize my documents"))["mode"] == "document_list"
+    from app.services.rag.catalog import catalog_intent
+    for other in ("How many chillers are maintained?", "Summarize the termination clause", "What documents must the client provide?",
+                  "Which licenses expire in 2026?", "List the payment terms"):
+        assert catalog_intent(other) is None
+
+
+async def test_masked_roles_do_not_see_file_names(api):
+    doc_id = await _plain_contract(api)
+    await api.client.post(f"/api/v1/documents/{doc_id}/approve", headers=api.admin)
+    viewer = await api.user("viewer")
+    for url in ("/api/v1/documents/", f"/api/v1/documents/{doc_id}", f"/api/v1/documents/{doc_id}/export"):
+        r = await api.client.get(url, headers=viewer)
+        assert r.status_code == 200 and "Salem" not in r.text, url
+    for q in ("List all my documents", "How much notice to terminate the agreement?"):
+        r = await api.client.post("/api/v1/rag/query", headers=viewer, json={"query": q})
+        assert r.status_code == 200 and "Salem" not in r.text
+    assert "Salem" in (await api.client.get(f"/api/v1/documents/{doc_id}", headers=api.admin)).text

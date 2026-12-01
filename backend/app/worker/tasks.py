@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import and_, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import bind_tenant
 from app.models.document import Document, DocumentPage, ExtractedField, ValidationResult
 from app.models.document_chunk import DocumentChunk
 from app.models.document_type import DocumentType
@@ -40,10 +41,13 @@ def _frame_count(content: bytes) -> int:
         return 1
 
 
-def _prepare(raw: bytes, mime_type: str) -> tuple[bytes, Dict[str, Any]]:
+def _prepare(raw: bytes, mime_type: str, provider) -> tuple[bytes, Dict[str, Any]]:
     """Single images are cleaned here; PDFs, Office/text and multi-frame images are handled per page by the adapter."""
     if not (mime_type or "").startswith("image/") or _frame_count(raw) > 1:
         return raw, {"transforms": []}
+    if hasattr(provider, "prepare_image"):
+        # Reads the page once; the provider keeps that result for the steps below
+        return provider.prepare_image(raw)
     return ImagePreprocessor.preprocess_image(raw)
 
 
@@ -52,6 +56,12 @@ def _map_box(box: Optional[BoundingBox], transforms: list) -> Optional[BoundingB
         return box
     x, y, w, h = map_box_to_original(box.x, box.y, box.width, box.height, transforms)
     return BoundingBox(x=round(x, 4), y=round(y, 4), width=round(max(0.001, w), 4), height=round(max(0.001, h), 4))
+
+
+def _is_plain_document(pages, confidence: float) -> bool:
+    """Clearly legible running text, as opposed to a scan that could not be read or classified."""
+    words = sum(1 for p in pages for b in p.blocks if len(b["text"]) >= 2)
+    return words >= 20 and confidence >= 0.75
 
 
 def _retries_left() -> int:
@@ -91,6 +101,7 @@ async def _index_chunks(db: AsyncSession, doc: Document, chunks: List[Dict[str, 
 
 
 async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession) -> Optional[Document]:
+    await bind_tenant(db, tenant_id)
     stmt = select(Document).where(and_(Document.id == document_id, Document.tenant_id == tenant_id))
     doc = (await db.execute(stmt)).scalar_one_or_none()
     if not doc:
@@ -113,9 +124,9 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
         # 1. Load and prepare
         raw_bytes = await asyncio.to_thread(storage_service.get_document_bytes, doc.storage_path)
         t0 = time.perf_counter()
-        processed, meta = await asyncio.to_thread(_prepare, raw_bytes, doc.mime_type)
-        transforms = meta.get("transforms") or []
         provider = get_model_provider()
+        processed, meta = await asyncio.to_thread(_prepare, raw_bytes, doc.mime_type, provider)
+        transforms = meta.get("transforms") or []
         await emit("ocr", "processing", 40, (time.perf_counter() - t0) * 1000)
 
         # 2. Read text once (cached in the provider for classification and extraction)
@@ -197,7 +208,14 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
         def fail(rule: str, message: str, severity: str = "error"):
             outcomes.append({"rule_name": rule, "passed": False, "severity": severity, "message": message})
 
-        if not doc_type:
+        if not doc_type and _is_plain_document(extraction.pages, getattr(provider, "mean_confidence", 0.0)):
+            # Contracts, letters, reports: no fields to check, but useful for search once a person has looked
+            fail(
+                "UNSTRUCTURED_DOCUMENT",
+                "No standard form recognised. Approve to make its text searchable, or choose a type and reprocess.",
+                "warning",
+            )
+        elif not doc_type:
             fail("DOCUMENT_TYPE_CLASSIFICATION", "Document type not recognised. Choose a type and reprocess.")
         elif not any(f.value for f in fields):
             fail("NO_FIELDS_EXTRACTED", "No field values could be read from this document.")

@@ -111,7 +111,7 @@ async def evaluate_sample(adapter: LocalOCRAdapter, img_path: str, truth: Dict[s
     doc_type = truth.get("document_type", "emirates_id")
 
     # 1. Preprocess raster image
-    processed_bytes, prep_meta = ImagePreprocessor.preprocess_image(img_bytes)
+    processed_bytes, prep_meta = adapter.prepare_image(img_bytes)
 
     # 2. Extract fields via real LocalOCRAdapter
     extraction = await adapter.extract_fields(

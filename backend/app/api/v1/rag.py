@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.rbac import Permission
+from app.core.rbac import Permission, must_mask_pii
 from app.core.security import mask_pii_text
 from app.api.deps import require_permission, require_stream_permission, AuthenticatedActor
 from app.schemas.rag import RAGQueryRequest, RAGQueryResponse
@@ -61,7 +61,7 @@ async def query_documents(
         document_id=payload.document_id,
         top_k=payload.top_k,
         history=payload.history,
-        mask=_must_mask(actor),
+        mask=_must_mask(actor), hide_names=must_mask_pii(actor.role),
     )
     await _audit_query(db, request, actor, payload.query, payload.document_id, result["mode"], result["citations"])
     return result
@@ -82,7 +82,7 @@ async def stream_rag_answer(
 ):
     """Server-Sent Events version of /query."""
     prepared = await rag_service.prepare(
-        db=db, tenant_id=actor.tenant_id, query=query, document_id=document_id, mask=_must_mask(actor)
+        db=db, tenant_id=actor.tenant_id, query=query, document_id=document_id, mask=_must_mask(actor), hide_names=must_mask_pii(actor.role)
     )
     done = prepared.get("result")
     mode = done["mode"] if done else "hybrid_rag"

@@ -119,6 +119,11 @@ def mask_pii_value(key: str, val: Any) -> Any:
         
     return val
 
+def public_file_name(document_id: str, file_name: str) -> str:
+    """People put names and ID numbers in file names, so roles that see masked data get a neutral one."""
+    ext = re.search(r"\.[A-Za-z0-9]{1,5}$", file_name or "")
+    return f"document-{(document_id or '')[:8]}{ext.group(0).lower() if ext else ''}"
+
 def mask_pii_text(text: str) -> str:
     """Masks Emirates IDs, emails, and phone numbers in free-form text or RAG output."""
     if not isinstance(text, str) or not text:

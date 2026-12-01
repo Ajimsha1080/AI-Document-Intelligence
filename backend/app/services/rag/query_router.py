@@ -11,9 +11,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import mask_pii_value
+from app.core.security import mask_pii_value, public_file_name
 from app.models.document import Document, ExtractedField
 from app.models.document_type import DocumentType
+from app.services.cross_script import same_name
 from app.services.rag.arabic_normalizer import normalize_arabic_text
 from app.services.rag.providers import RAG_STOPWORDS
 
@@ -108,6 +109,10 @@ def _matches(token: str, words: Set[str]) -> bool:
     return False
 
 
+def _matches_other_script(token: str, words: Set[str]) -> bool:
+    return any(same_name(v, w) for v in _variants(token) for w in words)
+
+
 def names_subject(query: str, text: str, context: str = "") -> bool:
     """
     False when a question about one field names someone or something the text does not mention,
@@ -119,7 +124,7 @@ def names_subject(query: str, text: str, context: str = "") -> bool:
     if not subject:
         return True
     words = set(_tokens(text))
-    return any(_matches(t, words) for t in subject)
+    return any(_matches(t, words) or _matches_other_script(t, words) for t in subject)
 
 
 def detect_intent(query: str) -> Optional[Tuple[str, List[str]]]:
@@ -137,6 +142,7 @@ async def route_and_lookup_structured_field(
     document_id: Optional[str] = None,
     mask: bool = False,
     context: str = "",
+    hide_names: bool = False,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """
     Returns (handled, result). (False, None) means: use document search.
@@ -191,12 +197,17 @@ async def route_and_lookup_structured_field(
         subject = subject_tokens(query) or (subject_tokens(context) if context else [])
         if subject:
             scores: Dict[str, int] = {}
+            identity: Dict[str, Set[str]] = {}
             for did, (doc, _) in docs.items():
                 words: Set[str] = set(_tokens(re.sub(r"[_.]", " ", doc.file_name)))
                 for f in by_doc.get(did, []):
                     if f.field_name in IDENTITY_FIELDS and f.value:
                         words.update(_tokens(f.value))
+                identity[did] = words
                 scores[did] = sum(1 for t in subject if _matches(t, words))
+            if max(scores.values()) == 0:
+                # Asked in Arabic about a name written only in English, or the reverse
+                scores = {did: sum(1 for t in subject if _matches_other_script(t, w)) for did, w in identity.items()}
             best = max(scores.values())
             if best == 0:
                 # The question names someone or something we hold no document for
@@ -217,6 +228,9 @@ async def route_and_lookup_structured_field(
     def shown(f: ExtractedField) -> str:
         return str(mask_pii_value(f.field_name, f.value) if mask else f.value)
 
+    def title(doc: Document) -> str:
+        return public_file_name(doc.id, doc.file_name) if hide_names else doc.file_name
+
     def note(doc: Document, arabic: bool = False) -> str:
         if doc.status != "needs_review":
             return ""
@@ -226,7 +240,7 @@ async def route_and_lookup_structured_field(
         return {
             "chunk_id": f.id,
             "document_id": doc.id,
-            "document_name": doc.file_name,
+            "document_name": title(doc),
             "page": f.page_number,
             "bounding_box": f.bounding_box,
             "snippet": f"{f.field_name.replace('_', ' ')}: {shown(f)}{note(doc)}",
@@ -238,14 +252,14 @@ async def route_and_lookup_structured_field(
         return True, {
             "mode": "structured_field",
             "field_name": f.field_name,
-            "answer": f"The {label} is: {shown(f)}{note(doc)} (from {doc.file_name})",
-            "answer_ar": f"{label}: {shown(f)}{note(doc, True)} (من {doc.file_name})",
+            "answer": f"The {label} is: {shown(f)}{note(doc)} (from {title(doc)})",
+            "answer_ar": f"{label}: {shown(f)}{note(doc, True)} (من {title(doc)})",
             "confidence": f.confidence if f.confidence is not None else 0.0,
             "citations": [citation(doc, f)],
         }
 
     listed = answers[:5]
-    names = "; ".join(f"{doc.file_name}: {shown(f)}{note(doc)}" for doc, f in listed)
+    names = "; ".join(f"{title(doc)}: {shown(f)}{note(doc)}" for doc, f in listed)
     more = f" and {len(answers) - 5} more" if len(answers) > 5 else ""
     more_ar = f" و{len(answers) - 5} أخرى" if len(answers) > 5 else ""
     return True, {

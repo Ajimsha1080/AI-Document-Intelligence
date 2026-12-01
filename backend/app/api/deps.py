@@ -8,7 +8,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.database import get_db
+from app.core.database import bind_tenant, get_db
 from app.core.security import decode_access_token, password_fingerprint
 from app.core.rbac import Permission, has_permission
 from app.models.user import User, ApiKey
@@ -58,6 +58,7 @@ async def _actor_from_api_key(db: AsyncSession, key: Optional[ApiKey]) -> Authen
         if exp < datetime.now(timezone.utc):
             raise _unauthorized("Invalid or expired API key")
     await _require_active_tenant(db, key.tenant_id)
+    await bind_tenant(db, key.tenant_id)
     return AuthenticatedActor(
         id=key.id,
         tenant_id=key.tenant_id,
@@ -75,6 +76,7 @@ async def _actor_from_user(db: AsyncSession, user_id: str, tenant_id: str, finge
     if fingerprint != password_fingerprint(user.hashed_password):
         raise _unauthorized("Session is no longer valid")
     await _require_active_tenant(db, tenant_id)
+    await bind_tenant(db, tenant_id)
     return AuthenticatedActor(id=user.id, tenant_id=user.tenant_id, role=user.role, email=user.email)
 
 
