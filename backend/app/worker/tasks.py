@@ -134,14 +134,13 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
                                 )
                             )
             else:
-                total_pdf_pages = 1
-                if is_pdf:
-                    try:
-                        import pypdfium2 as pdfium
-                        total_pdf_pages = max(1, len(pdfium.PdfDocument(raw_bytes)))
-                    except Exception:
-                        total_pdf_pages = 1
-                for p_num in range(1, total_pdf_pages + 1):
+                from app.services.document_text_extractor import get_document_page_count
+                total_doc_pages = get_document_page_count(
+                    raw_bytes,
+                    mime_type=doc.mime_type,
+                    filename=doc.file_name or "",
+                )
+                for p_num in range(1, total_doc_pages + 1):
                     db.add(
                         DocumentPage(
                             document_id=doc.id,

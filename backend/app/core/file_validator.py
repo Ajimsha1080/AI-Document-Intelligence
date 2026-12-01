@@ -1,15 +1,34 @@
+import json
 import os
 from typing import Optional
 from fastapi import HTTPException, status
 import filetype
 from app.core.config import settings
+from app.services.document_text_extractor import (
+    OOXML_EXCEL_MIME,
+    OOXML_PPT_MIME,
+    OOXML_WORD_MIME,
+    detect_ooxml_mime,
+    is_safe_utf8_text,
+)
 
-# Strict allowed MIME types: PDF, JPG, PNG, TIFF only. SVG is strictly prohibited.
+# Allowed verified MIME types: PDF, raster images, OOXML Office docs, and safe UTF-8 text formats.
+# SVG and executables are strictly prohibited.
 ALLOWED_MIME_TYPES = {
     "application/pdf": ".pdf",
     "image/jpeg": ".jpg",
     "image/png": ".png",
     "image/tiff": ".tiff",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+    OOXML_WORD_MIME: ".docx",
+    OOXML_EXCEL_MIME: ".xlsx",
+    OOXML_PPT_MIME: ".pptx",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "application/json": ".json",
 }
 
 MIME_TO_EXTENSIONS = {
@@ -17,13 +36,36 @@ MIME_TO_EXTENSIONS = {
     "image/jpeg": [".jpg", ".jpeg"],
     "image/png": [".png"],
     "image/tiff": [".tif", ".tiff"],
+    "image/webp": [".webp"],
+    "image/bmp": [".bmp"],
+    "image/gif": [".gif"],
+    OOXML_WORD_MIME: [".docx"],
+    OOXML_EXCEL_MIME: [".xlsx"],
+    OOXML_PPT_MIME: [".pptx"],
+    "text/plain": [".txt", ".log"],
+    "text/csv": [".csv", ".tsv"],
+    "text/markdown": [".md", ".markdown"],
+    "application/json": [".json"],
 }
+
+TEXT_EXTENSION_TO_MIME = {
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".csv": "text/csv",
+    ".tsv": "text/csv",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".json": "application/json",
+}
+
+BLOCKED_EXTENSIONS = {".svg", ".svgz", ".html", ".htm", ".exe", ".dll", ".bat", ".cmd", ".ps1", ".sh", ".js"}
+
 
 def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
     """
-    Validates document content using magic bytes.
-    Prevents file extension spoofing attacks (e.g., executable disguised as PDF/PNG).
-    Enforces PDF, JPG, PNG, TIFF only. SVG is strictly prohibited.
+    Validates document content using magic bytes, OOXML container manifests, and safe UTF-8 checks.
+    Prevents file extension spoofing attacks (e.g., executable disguised as PDF/PNG/DOCX).
+    SVG and script/executable formats are strictly prohibited.
     Returns verified MIME type or raises HTTPException.
     """
     if not content:
@@ -32,18 +74,29 @@ def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
             detail="Empty file uploaded. Content cannot be zero bytes."
         )
 
-    # 1. Prohibit SVG explicitly
-    if content.strip().startswith(b"<svg") or b"<svg" in content[:1024]:
+    ext = os.path.splitext(filename)[1].lower() if filename else ""
+    head_lower = content[:4096].lower()
+
+    # 1. Prohibit SVG & dangerous active-content payloads explicitly
+    if ext in BLOCKED_EXTENSIONS or b"<svg" in head_lower or b"<script" in head_lower:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="SVG files are not permitted for security reasons. Allowed formats: PDF, JPG, PNG, TIFF."
+            detail=(
+                "Unsupported or prohibited file format for security reasons. "
+                "Allowed formats: PDF, PNG, JPG, TIFF, WEBP, BMP, GIF, DOCX, XLSX, PPTX, TXT, CSV, MD, JSON."
+            )
         )
 
-    # 2. Check with filetype library
+    # 2. Check binary magic signatures with filetype library
     kind = filetype.guess(content[:2048])
     mime = kind.mime if kind else None
 
-    # 3. Fallback check for raw signatures
+    # 3. Fallback check for raw signatures (PDF/images/OOXML/UTF-8 text)
+    if not mime or mime == "application/zip":
+        ooxml_mime = detect_ooxml_mime(content)
+        if ooxml_mime:
+            mime = ooxml_mime
+
     if not mime:
         if content.startswith(b"%PDF"):
             mime = "application/pdf"
@@ -53,19 +106,48 @@ def validate_magic_bytes(content: bytes, filename: Optional[str] = None) -> str:
             mime = "image/png"
         elif content.startswith(b"II*\x00") or content.startswith(b"MM\x00*"):
             mime = "image/tiff"
+        elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+            mime = "image/webp"
+        elif content.startswith(b"BM"):
+            mime = "image/bmp"
+        elif content.startswith(b"GIF87a") or content.startswith(b"GIF89a"):
+            mime = "image/gif"
+        elif is_safe_utf8_text(content):
+            if ext in TEXT_EXTENSION_TO_MIME:
+                mime = TEXT_EXTENSION_TO_MIME[ext]
+            elif not ext:
+                mime = "text/plain"
+
+    # Reject BMP masquerading or broken header ambiguity when BMP is small binary noise unless BMP header valid
+    if mime == "image/bmp":
+        try:
+            from PIL import Image
+            import io
+            with Image.open(io.BytesIO(content)) as img:
+                img.verify()
+        except Exception:
+            mime = None
+
+    if mime == "application/json":
+        try:
+            json.loads(content.decode("utf-8-sig"))
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Malformed JSON document."
+            )
 
     if not mime or mime not in ALLOWED_MIME_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 f"Unsupported or invalid file format (detected: {mime or 'unknown'}). "
-                f"Only verified PDF, JPG, PNG, and TIFF files are permitted."
+                f"Supported formats: PDF, JPG, PNG, TIFF, WEBP, BMP, GIF, DOCX, XLSX, PPTX, TXT, CSV, MD, JSON."
             )
         )
 
     # 4. Check extension match to prevent extension spoofing
     if filename:
-        ext = os.path.splitext(filename)[1].lower()
         allowed_exts = MIME_TO_EXTENSIONS.get(mime, [])
         if ext and ext not in allowed_exts:
             raise HTTPException(

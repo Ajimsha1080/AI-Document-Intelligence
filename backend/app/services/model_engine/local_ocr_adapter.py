@@ -77,28 +77,68 @@ class LocalOCRAdapter(BaseModelProvider):
     def _get_tesseract_cmd(self) -> Optional[str]:
         return self.get_tesseract_cmd()
 
+    def _build_tokens_from_plain_text(self, text: str, page_number: int) -> List[Dict[str, Any]]:
+        tokens: List[Dict[str, Any]] = []
+        lines = text.splitlines()
+        total_lines = max(1, len(lines))
+        for line_idx, line in enumerate(lines):
+            words = [w for w in line.split() if w]
+            if not words:
+                continue
+            row_y = round(min(0.95, 0.06 + (line_idx / max(42, total_lines)) * 0.88), 4)
+            col_step = min(0.085, 0.86 / max(1, len(words)))
+            for w_idx, w in enumerate(words):
+                col_x = round(min(0.90, 0.04 + w_idx * col_step), 4)
+                tokens.append({
+                    "text": w,
+                    "box": BoundingBox(x=col_x, y=row_y, width=0.055, height=0.02, page=page_number),
+                    "conf": 0.99,
+                    "left": col_x,
+                    "top": row_y,
+                    "right": round(col_x + 0.055, 4),
+                    "bottom": round(row_y + 0.02, 4),
+                    "center_x": round(col_x + 0.0275, 4),
+                    "center_y": round(row_y + 0.01, 4),
+                    "page_number": page_number,
+                    "line_num": line_idx,
+                    "block_num": 0,
+                })
+        return tokens
+
     def _get_document_tokens_and_pages(
         self,
         document_bytes: bytes
     ) -> Tuple[List[Dict[str, Any]], List[DocumentPageLayout], str]:
         """
-        Extracts OCR tokens and pages once per document with caching.
-        Handles multi-page PDFs (up to 10 pages).
-        Keeps ALL OCR tokens (not truncated to 50).
+        Extracts tokens and pages once per document with caching.
+        Supports digital/scanned multi-page PDFs, multi-frame images (TIFF/GIF/WEBP),
+        single raster images (PNG/JPG/BMP), OOXML Office documents (.docx/.xlsx/.pptx),
+        and UTF-8 structured text files (.txt/.csv/.md/.json).
         """
         doc_hash = hashlib.sha256(document_bytes).hexdigest()
         if doc_hash in self._cache:
             return self._cache[doc_hash]
 
-        if not self.is_available():
-            empty_pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
-            self._cache[doc_hash] = ([], empty_pages, "")
-            return [], empty_pages, ""
+        from app.services.document_text_extractor import extract_structured_pages_text
 
         all_tokens: List[Dict[str, Any]] = []
         pages: List[DocumentPageLayout] = []
+        has_ocr = self.is_available()
 
-        if document_bytes.startswith(b"%PDF"):
+        structured_pages = extract_structured_pages_text(document_bytes)
+        if structured_pages is not None:
+            for page_idx, page_text in enumerate(structured_pages, start=1):
+                p_tokens = self._build_tokens_from_plain_text(page_text, page_idx)
+                all_tokens.extend(p_tokens)
+                pages.append(
+                    DocumentPageLayout(
+                        page_number=page_idx,
+                        width=1240,
+                        height=1754,
+                        blocks=[{"text": t["text"], "box": t["box"]} for t in p_tokens],
+                    )
+                )
+        elif document_bytes.startswith(b"%PDF"):
             try:
                 import pypdfium2 as pdfium
                 pdf = pdfium.PdfDocument(document_bytes)
@@ -115,28 +155,11 @@ class LocalOCRAdapter(BaseModelProvider):
                         textpage = page.get_textpage()
                         digital_text = (textpage.get_text_range() or "").strip()
                         if len(digital_text) >= 15:
-                            words = [w for w in digital_text.split() if w]
-                            for idx_w, w in enumerate(words):
-                                row_y = round(min(0.95, 0.05 + (idx_w // 12) * 0.03), 4)
-                                col_x = round(min(0.90, 0.05 + (idx_w % 12) * 0.075), 4)
-                                p_tokens.append({
-                                    "text": w,
-                                    "box": BoundingBox(x=col_x, y=row_y, width=0.06, height=0.025, page=page_idx + 1),
-                                    "conf": 0.98,
-                                    "left": col_x,
-                                    "top": row_y,
-                                    "right": round(col_x + 0.06, 4),
-                                    "bottom": round(row_y + 0.025, 4),
-                                    "center_x": round(col_x + 0.03, 4),
-                                    "center_y": round(row_y + 0.0125, 4),
-                                    "page_number": page_idx + 1,
-                                    "line_num": idx_w // 12,
-                                    "block_num": 0,
-                                })
+                            p_tokens = self._build_tokens_from_plain_text(digital_text, page_idx + 1)
                     except Exception:
                         p_tokens = []
 
-                    if not p_tokens:
+                    if not p_tokens and has_ocr:
                         pil_img = page.render(scale=2.0).to_pil()
                         img_w, img_h = pil_img.size
                         buf = io.BytesIO()
@@ -158,32 +181,57 @@ class LocalOCRAdapter(BaseModelProvider):
                 logger.warning(f"Failed to extract tokens from PDF: {e}")
         else:
             try:
-                img = Image.open(io.BytesIO(document_bytes))
-                img_w, img_h = img.size
+                with Image.open(io.BytesIO(document_bytes)) as img:
+                    n_frames = max(1, int(getattr(img, "n_frames", 1)))
+                    for frame_idx in range(n_frames):
+                        if n_frames > 1:
+                            img.seek(frame_idx)
+                        frame_img = img.copy()
+                        if frame_img.mode not in ("RGB", "RGBA"):
+                            frame_img = frame_img.convert("RGB")
+                        img_w, img_h = frame_img.size
+                        p_tokens: List[Dict[str, Any]] = []
+                        if has_ocr:
+                            if n_frames > 1:
+                                f_buf = io.BytesIO()
+                                frame_img.save(f_buf, format="PNG")
+                                frame_bytes = f_buf.getvalue()
+                            else:
+                                frame_bytes = document_bytes
+                            try:
+                                p_tokens = self._extract_tokens_with_boxes(
+                                    frame_bytes, img_w, img_h, page_number=frame_idx + 1
+                                )
+                            except TypeError:
+                                p_tokens = self._extract_tokens_with_boxes(frame_bytes, img_w, img_h)
+                        all_tokens.extend(p_tokens)
+                        pages.append(
+                            DocumentPageLayout(
+                                page_number=frame_idx + 1,
+                                width=img_w,
+                                height=img_h,
+                                blocks=[{"text": t["text"], "box": t["box"]} for t in p_tokens],
+                            )
+                        )
             except Exception:
-                img_w, img_h = 1000, 600
+                pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
 
-            try:
-                tokens = self._extract_tokens_with_boxes(document_bytes, img_w, img_h)
-            except TypeError:
-                tokens = self._extract_tokens_with_boxes(document_bytes, img_w, img_h, page_number=1)
-            all_tokens = tokens
-            pages = [
-                DocumentPageLayout(
-                    page_number=1,
-                    width=img_w,
-                    height=img_h,
-                    blocks=[{"text": t["text"], "box": t["box"]} for t in tokens]
-                )
-            ]
+        if not pages:
+            pages = [DocumentPageLayout(page_number=1, width=1000, height=600, blocks=[])]
 
         full_text = " ".join(t.get("text", "") for t in all_tokens)
         self._cache[doc_hash] = (all_tokens, pages, full_text)
         return all_tokens, pages, full_text
 
+    def _can_process_without_ocr(self, document_bytes: bytes) -> bool:
+        if document_bytes.startswith(b"%PDF"):
+            return True
+        from app.services.document_text_extractor import extract_structured_pages_text
+        return extract_structured_pages_text(document_bytes) is not None
+
     async def classify_document(self, document_bytes: bytes, filename: str = "") -> ClassificationResult:
         """
-        Classifies document strictly by examining scored specific textual markers from real OCR text.
+        Classifies document strictly by examining scored specific textual markers from real OCR/text tokens.
         Never defaults everything to 'emirates_id' due to matching 'emirates'.
         Requires specific markers like:
         - 784-XXXX-XXXXXXX-X / 'identity card' -> emirates_id
@@ -191,7 +239,7 @@ class LocalOCRAdapter(BaseModelProvider):
         - 'invoice' / 'TRN' / 'فاتورة' -> commercial_invoice
         Otherwise returns 'unknown'.
         """
-        if not self.is_available():
+        if not self.is_available() and not self._can_process_without_ocr(document_bytes):
             return ClassificationResult(document_type_code="unknown", confidence=0.0, language="none")
 
         tokens, _, full_text = self._get_document_tokens_and_pages(document_bytes)
@@ -276,8 +324,8 @@ class LocalOCRAdapter(BaseModelProvider):
         Extracts fields using local OCR tokens.
         If Tesseract is not installed, returns empty fields with confidence 0.0.
         """
-        # If no Tesseract, return empty fields with 0 confidence
-        if not self.is_available():
+        # If no Tesseract and format requires raster OCR, return empty fields with 0 confidence
+        if not self.is_available() and not self._can_process_without_ocr(document_bytes):
             expected_keys = []
             if document_type_code == "emirates_id":
                 expected_keys = ["id_number", "full_name_ar", "full_name_en", "nationality_ar", "nationality_en", "expiry_date", "date_of_birth"]

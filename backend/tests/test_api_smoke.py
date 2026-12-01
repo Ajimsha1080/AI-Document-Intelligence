@@ -302,3 +302,121 @@ async def test_multipage_pdf_and_schema_crud(test_client):
 
     r_del = await client.delete(f"/api/v1/document-types/{schema_id}", headers=headers)
     assert r_del.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_all_document_formats_and_security(test_client):
+    import json
+    import zipfile
+
+    client, SessionLocal = test_client
+
+    login_res = await client.post(
+        "/api/v1/auth/login",
+        json={"email": settings.DEFAULT_ADMIN_EMAIL, "password": settings.DEFAULT_ADMIN_PASSWORD},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Helper to create an in-memory .docx archive
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+        )
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>BrightForge Standard Policy 2026</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+    docx_bytes = docx_buf.getvalue()
+
+    # Helper to create WEBP and 2-page TIFF
+    webp_buf = io.BytesIO()
+    Image.new("RGB", (120, 80), color="white").save(webp_buf, format="WEBP")
+    webp_bytes = webp_buf.getvalue()
+
+    tiff_buf = io.BytesIO()
+    t1 = Image.new("RGB", (120, 80), color="white")
+    t2 = Image.new("RGB", (120, 80), color="lightgray")
+    t1.save(tiff_buf, format="TIFF", save_all=True, append_images=[t2])
+    tiff_bytes = tiff_buf.getvalue()
+
+    bmp_buf = io.BytesIO()
+    Image.new("RGB", (100, 60), color="white").save(bmp_buf, format="BMP")
+    bmp_bytes = bmp_buf.getvalue()
+
+    valid_samples = [
+        ("notes.txt", b"Quarterly compliance memo\nOwner: Operations", "text/plain"),
+        ("ledger.csv", b"item,qty,amount\nWidget,5,250.00", "text/csv"),
+        ("readme.md", b"# Policy Guide\nAll records must be archived.", "text/markdown"),
+        ("payload.json", json.dumps({"contract": "BF-2026", "status": "active"}).encode("utf-8"), "application/json"),
+        ("scan.webp", webp_bytes, "image/webp"),
+        ("scan.bmp", bmp_bytes, "image/bmp"),
+        ("multiscan.tiff", tiff_bytes, "image/tiff"),
+        ("policy.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ]
+
+    from app.worker.tasks import process_document_pipeline
+
+    uploaded_ids = {}
+    for fname, content, expected_mime in valid_samples:
+        r_up = await client.post(
+            "/api/v1/documents/upload",
+            files={"file": (fname, content, expected_mime)},
+            data={"document_type_code": "auto"},
+            headers=headers,
+        )
+        assert r_up.status_code == 201, f"{fname} failed upload: {r_up.text}"
+        up_json = r_up.json()
+        assert up_json["mime_type"] == expected_mime
+        uploaded_ids[fname] = up_json["id"]
+
+        # Verify /preview serves PNG
+        r_prev = await client.get(f"/api/v1/documents/{up_json['id']}/preview?page=1", headers=headers)
+        assert r_prev.status_code == 200
+        assert r_prev.headers["content-type"].startswith("image/png")
+        assert r_prev.content.startswith(b"\x89PNG")
+
+    # Verify multi-page TIFF reports 2 pages via pipeline & preview page=2
+    async with SessionLocal() as db:
+        tiff_doc = await process_document_pipeline(uploaded_ids["multiscan.tiff"], settings.DEFAULT_TENANT_ID, db=db)
+        assert tiff_doc.status == "needs_review"
+        docx_doc = await process_document_pipeline(uploaded_ids["policy.docx"], settings.DEFAULT_TENANT_ID, db=db)
+        assert docx_doc.status == "needs_review"
+
+    r_tiff_detail = await client.get(f"/api/v1/documents/{uploaded_ids['multiscan.tiff']}", headers=headers)
+    assert r_tiff_detail.status_code == 200
+    assert r_tiff_detail.json()["page_count"] == 2
+
+    # RAG query finds extracted text from DOCX without Tesseract
+    r_rag = await client.post(
+        "/api/v1/rag/query",
+        json={"query": "BrightForge Standard Policy 2026"},
+        headers=headers,
+    )
+    assert r_rag.status_code == 200
+    assert any(c["document_name"] == "policy.docx" for c in r_rag.json()["citations"])
+
+    # Security checks: block SVG XSS, executable MZ header, generic non-OOXML ZIP spoofed as .docx, malformed JSON
+    bad_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+        zf.writestr("random.txt", "not an office file")
+
+    blocked_samples = [
+        ("xss.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/svg+xml"),
+        ("malware.txt", b"MZ\x90\x00\x03\x00\x00\x00binary", "text/plain"),
+        ("fake.docx", bad_zip_buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ("broken.json", b"{not valid json", "application/json"),
+    ]
+    for fname, content, mime in blocked_samples:
+        r_bad = await client.post(
+            "/api/v1/documents/upload",
+            files={"file": (fname, content, mime)},
+            headers=headers,
+        )
+        assert r_bad.status_code == 400, f"{fname} should have been rejected: {r_bad.status_code}"

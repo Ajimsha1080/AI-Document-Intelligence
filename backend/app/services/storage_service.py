@@ -12,7 +12,16 @@ MIME_EXTENSION_MAP = {
     "image/png": ".png",
     "image/webp": ".webp",
     "image/tiff": ".tiff",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
     "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "application/json": ".json",
 }
 
 def get_extension_for_mime(mime_type: str, fallback_filename: str = "") -> str:

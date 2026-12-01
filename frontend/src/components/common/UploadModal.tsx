@@ -11,14 +11,34 @@ interface UploadModalProps {
 }
 
 export function UploadModal({ isOpen, onClose }: UploadModalProps) {
-  const { refreshDocuments, showToast, language, setCurrentScreen, setSelectedDocumentId } = useApp();
+  const { refreshDocuments, showToast, language, setCurrentScreen, setSelectedDocumentId, schemas } = useApp();
   const [isDragging, setIsDragging] = useState(false);
   const [selectedType, setSelectedType] = useState<string>("auto");
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   if (!isOpen) return null;
+
+  const fallbackTypes = [
+    { id: "emirates_id", label: "Emirates ID" },
+    { id: "uae_trade_license", label: "Trade License" },
+    { id: "commercial_invoice", label: "Commercial Invoice" },
+  ];
+
+  const schemaOptions =
+    schemas && schemas.length > 0
+      ? schemas.map((s) => ({
+          id: s.code,
+          label: language === "ar" ? s.nameAr || s.nameEn : s.nameEn || s.code,
+        }))
+      : fallbackTypes;
+
+  const typeOptions = [
+    { id: "auto", label: language === "ar" ? "كشف تلقائي" : "Auto Detect" },
+    ...schemaOptions,
+  ];
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -32,37 +52,58 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadFile(e.dataTransfer.files[0]);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      uploadFiles(Array.from(e.dataTransfer.files));
     }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      uploadFile(e.target.files[0]);
+    if (e.target.files && e.target.files.length > 0) {
+      uploadFiles(Array.from(e.target.files));
     }
   };
 
-  const uploadFile = async (file: File) => {
+  const uploadFiles = async (files: File[]) => {
     setIsUploading(true);
     setUploadProgress(10);
 
     try {
       const typeOverride = selectedType === "auto" ? undefined : selectedType;
-      const uploadedDoc = await api.documents.upload(file, typeOverride, (progress: number) => {
-        setUploadProgress(progress);
-      });
+      let lastUploadedDoc: any = null;
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setUploadStatusText(
+          files.length > 1
+            ? `Uploading ${i + 1} of ${files.length}: ${file.name}`
+            : `Uploading... ${uploadProgress}%`
+        );
+        const uploadedDoc = await api.documents.upload(file, typeOverride, (progress: number) => {
+          const overall = Math.round(((i + progress / 100) / files.length) * 100);
+          setUploadProgress(overall);
+          setUploadStatusText(
+            files.length > 1
+              ? `Uploading ${i + 1} of ${files.length} (${overall}%)`
+              : `Uploading... ${overall}%`
+          );
+        });
+        lastUploadedDoc = uploadedDoc;
+      }
 
       setUploadProgress(100);
       showToast(
         "success",
-        `Uploaded ${file.name} successfully. Processing pipeline started.`,
-        `تم تحميل ${file.name} بنجاح. بدأت المعالجة الآلية.`
+        files.length > 1
+          ? `Uploaded ${files.length} documents successfully. Processing pipeline started.`
+          : `Uploaded ${files[0].name} successfully. Processing pipeline started.`,
+        files.length > 1
+          ? `تم تحميل ${files.length} مستندات بنجاح. بدأت المعالجة الآلية.`
+          : `تم تحميل ${files[0].name} بنجاح. بدأت المعالجة الآلية.`
       );
 
       await refreshDocuments();
-      if (uploadedDoc && uploadedDoc.id) {
-        setSelectedDocumentId(uploadedDoc.id);
+      if (lastUploadedDoc && lastUploadedDoc.id) {
+        setSelectedDocumentId(lastUploadedDoc.id);
         setCurrentScreen("review");
       }
       onClose();
@@ -75,6 +116,10 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
     } finally {
       setIsUploading(false);
       setUploadProgress(0);
+      setUploadStatusText("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
     }
   };
 
@@ -111,18 +156,14 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
           <label className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
             {language === "ar" ? "نوع المستند (تلقائي أو محدد)" : "Document Type"}
           </label>
-          <div className="grid grid-cols-4 gap-2 text-xs">
-            {[
-              { id: "auto", label: "Auto Detect" },
-              { id: "emirates_id", label: "Emirates ID" },
-              { id: "uae_trade_license", label: "Trade License" },
-              { id: "commercial_invoice", label: "Invoice" },
-            ].map((t) => (
+          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto text-xs pr-0.5">
+            {typeOptions.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setSelectedType(t.id)}
-                className={`px-2 py-1.5 rounded-lg border font-medium text-center truncate transition ${
+                title={t.label}
+                className={`px-2.5 py-1.5 rounded-lg border font-medium text-center truncate max-w-[160px] transition ${
                   selectedType === t.id
                     ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 border-transparent shadow-xs"
                     : "border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-zinc-800"
@@ -149,7 +190,8 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".png,.jpg,.jpeg,.pdf,.tiff"
+            multiple
+            accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.webp,.bmp,.gif,.docx,.xlsx,.pptx,.txt,.csv,.tsv,.md,.markdown,.json"
             onChange={handleFileChange}
             className="hidden"
           />
@@ -164,13 +206,15 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
 
           <p className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
             {isUploading
-              ? `Uploading... ${uploadProgress}%`
+              ? uploadStatusText || `Uploading... ${uploadProgress}%`
               : language === "ar"
               ? "اسحب المستند هنا أو اضغط للاختيار"
               : "Drag & drop document here, or click to browse"}
           </p>
-          <p className="text-xs text-zinc-400 mt-1">
-            PNG, JPG, PDF up to 25MB · Emirates ID, Trade License, Commercial Invoice
+          <p className="text-xs text-zinc-400 mt-1 max-w-sm">
+            {language === "ar"
+              ? "PDF، الصور (PNG, JPG, TIFF, WEBP, BMP, GIF)، Office (DOCX, XLSX, PPTX)، والنصوص (TXT, CSV, MD, JSON) حتى 25 ميجابايت"
+              : "PDF, Images (PNG, JPG, TIFF, WEBP, BMP, GIF), Office (DOCX, XLSX, PPTX), Text (TXT, CSV, MD, JSON) up to 25MB"}
           </p>
 
           {isUploading && (

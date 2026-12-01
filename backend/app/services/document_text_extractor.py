@@ -1,0 +1,387 @@
+import csv
+import io
+import json
+import re
+import textwrap
+import zipfile
+import xml.etree.ElementTree as ET
+from typing import List, Optional, Tuple
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+OOXML_WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+OOXML_EXCEL_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+OOXML_PPT_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+TEXT_MIME_TYPES = {
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "application/json",
+}
+
+OOXML_MIME_TYPES = {
+    OOXML_WORD_MIME,
+    OOXML_EXCEL_MIME,
+    OOXML_PPT_MIME,
+}
+
+STRUCTURED_TEXT_MIME_TYPES = TEXT_MIME_TYPES | OOXML_MIME_TYPES
+
+IMAGE_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/webp",
+    "image/bmp",
+    "image/gif",
+}
+
+
+def detect_ooxml_mime(content: bytes) -> Optional[str]:
+    """
+    Inspects ZIP archive manifests to identify verified Office Open XML documents
+    (.docx, .xlsx, .pptx). Rejects arbitrary/non-Office ZIP archives.
+    """
+    if not (content.startswith(b"PK\x03\x04") or content.startswith(b"PK\x05\x06")):
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+            names = set(zf.namelist())
+            if "word/document.xml" in names:
+                return OOXML_WORD_MIME
+            if "xl/workbook.xml" in names:
+                return OOXML_EXCEL_MIME
+            if "ppt/presentation.xml" in names:
+                return OOXML_PPT_MIME
+    except Exception:
+        return None
+    return None
+
+
+def is_safe_utf8_text(content: bytes) -> bool:
+    """
+    Verifies content is valid UTF-8 text without null bytes, executable signatures,
+    or dangerous SVG/script payloads.
+    """
+    if not content or b"\x00" in content:
+        return False
+    if content.startswith(b"MZ") or content.startswith(b"\x7fELF") or content.startswith(b"#!"):
+        return False
+
+    head_lower = content[:4096].lower()
+    if b"<svg" in head_lower or b"<script" in head_lower:
+        return False
+
+    try:
+        decoded = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+
+    if not decoded.strip():
+        return False
+
+    # Reject binary payloads disguised as high-control UTF-8 streams
+    disallowed_ctrl = sum(
+        1 for ch in decoded[:4096]
+        if ord(ch) < 32 and ch not in ("\n", "\r", "\t")
+    )
+    return disallowed_ctrl == 0
+
+
+def _paginate_lines(lines: List[str], max_chars: int = 92, lines_per_page: int = 42) -> List[str]:
+    wrapped: List[str] = []
+    for raw_line in lines:
+        expanded = raw_line.replace("\t", "    ").rstrip()
+        if not expanded:
+            wrapped.append("")
+            continue
+        chunks = textwrap.wrap(expanded, width=max_chars, break_long_words=True, break_on_hyphens=False)
+        wrapped.extend(chunks or [""])
+
+    if not wrapped:
+        return ["(Empty document)"]
+
+    pages: List[str] = []
+    for start in range(0, len(wrapped), lines_per_page):
+        pages.append("\n".join(wrapped[start:start + lines_per_page]))
+    return pages or ["(Empty document)"]
+
+
+def _extract_docx_pages(content: bytes) -> List[str]:
+    lines: List[str] = []
+    with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+
+    def local_tag(elem: ET.Element) -> str:
+        return elem.tag.rsplit("}", 1)[-1]
+
+    for elem in root.iter():
+        tag = local_tag(elem)
+        if tag == "p":
+            texts = [t.text for t in elem.iter() if local_tag(t) == "t" and t.text]
+            para = "".join(texts).strip()
+            if para:
+                lines.append(para)
+                lines.append("")
+    if not lines:
+        all_texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+        lines = all_texts
+    return _paginate_lines(lines)
+
+
+def _col_letters_to_index(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _extract_xlsx_pages(content: bytes) -> List[str]:
+    pages: List[str] = []
+    with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+        names = set(zf.namelist())
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root:
+                parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
+                shared_strings.append("".join(parts))
+
+        sheet_files = sorted(
+            n for n in names
+            if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)
+        )
+        if not sheet_files:
+            return ["(Empty workbook)"]
+
+        for s_idx, sheet_name in enumerate(sheet_files, start=1):
+            s_root = ET.fromstring(zf.read(sheet_name))
+            rows_lines: List[str] = [f"=== Worksheet {s_idx} ({sheet_name.rsplit('/', 1)[-1]}) ===", ""]
+            for row in s_root.iter():
+                if not row.tag.endswith("}row"):
+                    continue
+                row_cells: dict[int, str] = {}
+                max_col = -1
+                for cell in row:
+                    if not cell.tag.endswith("}c"):
+                        continue
+                    c_ref = cell.attrib.get("r", "")
+                    c_idx = _col_letters_to_index(c_ref) if c_ref else (max_col + 1)
+                    c_type = cell.attrib.get("t", "")
+                    val = ""
+                    if c_type == "inlineStr":
+                        val = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}t"))
+                    else:
+                        v_elem = next((ch for ch in cell if ch.tag.endswith("}v")), None)
+                        if v_elem is not None and v_elem.text is not None:
+                            raw_v = v_elem.text
+                            if c_type == "s":
+                                try:
+                                    val = shared_strings[int(raw_v)]
+                                except Exception:
+                                    val = raw_v
+                            else:
+                                val = raw_v
+                    row_cells[c_idx] = val
+                    max_col = max(max_col, c_idx)
+                if max_col >= 0:
+                    rendered = [row_cells.get(i, "").strip() for i in range(max_col + 1)]
+                    if any(rendered):
+                        rows_lines.append(" | ".join(rendered))
+            pages.extend(_paginate_lines(rows_lines))
+    return pages or ["(Empty workbook)"]
+
+
+def _extract_pptx_pages(content: bytes) -> List[str]:
+    pages: List[str] = []
+    with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+        slide_files = [
+            n for n in zf.namelist()
+            if re.match(r"^ppt/slides/slide\d+\.xml$", n)
+        ]
+        slide_files.sort(key=lambda s: int(re.findall(r"slide(\d+)\.xml$", s)[0]))
+        for idx, slide_path in enumerate(slide_files, start=1):
+            root = ET.fromstring(zf.read(slide_path))
+            lines = [f"=== Slide {idx} ===", ""]
+            for p_elem in root.iter():
+                if p_elem.tag.endswith("}p"):
+                    texts = [t.text for t in p_elem.iter() if t.tag.endswith("}t") and t.text]
+                    line = "".join(texts).strip()
+                    if line:
+                        lines.append(line)
+            pages.extend(_paginate_lines(lines))
+    return pages or ["(Empty presentation)"]
+
+
+def extract_structured_pages_text(
+    content: bytes,
+    mime_type: Optional[str] = None,
+    filename: str = "",
+) -> Optional[List[str]]:
+    """
+    Extracts paginated plain text pages for Office documents (.docx, .xlsx, .pptx)
+    and UTF-8 text documents (.txt, .csv, .md, .json).
+    Returns None for PDFs or raster images.
+    """
+    ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
+    effective_mime = mime_type
+
+    if not effective_mime:
+        effective_mime = detect_ooxml_mime(content)
+
+    if effective_mime == OOXML_WORD_MIME or (ext == "docx" and detect_ooxml_mime(content) == OOXML_WORD_MIME):
+        return _extract_docx_pages(content)
+    if effective_mime == OOXML_EXCEL_MIME or (ext == "xlsx" and detect_ooxml_mime(content) == OOXML_EXCEL_MIME):
+        return _extract_xlsx_pages(content)
+    if effective_mime == OOXML_PPT_MIME or (ext == "pptx" and detect_ooxml_mime(content) == OOXML_PPT_MIME):
+        return _extract_pptx_pages(content)
+
+    is_text = (
+        effective_mime in TEXT_MIME_TYPES
+        or (not effective_mime and ext in {"txt", "log", "csv", "tsv", "md", "markdown", "json"} and is_safe_utf8_text(content))
+        or (not effective_mime and not ext and not content.startswith(b"%PDF") and is_safe_utf8_text(content))
+    )
+    if not is_text:
+        return None
+
+    decoded = content.decode("utf-8-sig", errors="replace")
+    if effective_mime == "application/json" or ext == "json":
+        try:
+            parsed = json.loads(decoded)
+            decoded = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+    elif effective_mime == "text/csv" or ext in {"csv", "tsv"}:
+        delimiter = "\t" if ext == "tsv" else ","
+        try:
+            reader = csv.reader(io.StringIO(decoded), delimiter=delimiter)
+            formatted_rows = [" | ".join(cell.strip() for cell in row) for row in reader if any(c.strip() for c in row)]
+            if formatted_rows:
+                return _paginate_lines(formatted_rows)
+        except Exception:
+            pass
+
+    return _paginate_lines(decoded.splitlines())
+
+
+def _load_preview_font(size: int) -> ImageFont.ImageFont:
+    candidates = [
+        "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ]
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def render_text_page_to_png(
+    page_text: str,
+    page_number: int = 1,
+    total_pages: int = 1,
+    title: str = "",
+) -> bytes:
+    """Renders a structured text/Office page onto a crisp A4 white PNG image."""
+    width, height = 1240, 1754
+    img = Image.new("RGB", (width, height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    header_font = _load_preview_font(20)
+    body_font = _load_preview_font(21)
+
+    # Header strip
+    draw.rectangle([(0, 0), (width, 76)], fill=(244, 244, 245))
+    draw.line([(0, 76), (width, 76)], fill=(228, 228, 231), width=2)
+    header_label = (title or "Document Preview")[:64]
+    draw.text((48, 26), header_label, fill=(24, 24, 27), font=header_font)
+    page_label = f"Page {page_number} of {max(1, total_pages)}"
+    draw.text((width - 210, 26), page_label, fill=(113, 113, 122), font=header_font)
+
+    # Body text
+    y = 112
+    line_height = 34
+    for line in page_text.splitlines():
+        if y > height - 64:
+            break
+        draw.text((48, y), line, fill=(24, 24, 27), font=body_font)
+        y += line_height
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def get_document_page_count(
+    content: bytes,
+    mime_type: Optional[str] = None,
+    filename: str = "",
+) -> int:
+    """Determines exact page count across PDF, multi-frame TIFF/GIF/WEBP, text, and Office files."""
+    if content.startswith(b"%PDF") or mime_type == "application/pdf":
+        try:
+            import pypdfium2 as pdfium
+            pdf_doc = pdfium.PdfDocument(content)
+            return max(1, len(pdf_doc))
+        except Exception:
+            return 1
+
+    structured = extract_structured_pages_text(content, mime_type=mime_type, filename=filename)
+    if structured is not None:
+        return max(1, len(structured))
+
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            return max(1, int(getattr(img, "n_frames", 1)))
+    except Exception:
+        return 1
+
+
+def render_document_page_png(
+    content: bytes,
+    page: int = 1,
+    mime_type: Optional[str] = None,
+    filename: str = "",
+) -> Tuple[bytes, int, int]:
+    """
+    Renders the requested 1-indexed page of any supported document into PNG bytes
+    alongside (width, height).
+    """
+    if content.startswith(b"%PDF") or mime_type == "application/pdf":
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(content)
+        if len(pdf) == 0:
+            raise ValueError("PDF has no pages")
+        page_idx = max(0, min(page - 1, len(pdf) - 1))
+        pil_image = pdf[page_idx].render(scale=2.5).to_pil()
+        buf = io.BytesIO()
+        pil_image.save(buf, format="PNG")
+        return buf.getvalue(), pil_image.width, pil_image.height
+
+    structured = extract_structured_pages_text(content, mime_type=mime_type, filename=filename)
+    if structured is not None:
+        total = max(1, len(structured))
+        idx = max(0, min(page - 1, total - 1))
+        png_bytes = render_text_page_to_png(
+            structured[idx],
+            page_number=idx + 1,
+            total_pages=total,
+            title=filename,
+        )
+        return png_bytes, 1240, 1754
+
+    with Image.open(io.BytesIO(content)) as img:
+        n_frames = max(1, int(getattr(img, "n_frames", 1)))
+        if n_frames > 1:
+            img.seek(max(0, min(page - 1, n_frames - 1)))
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), img.width, img.height

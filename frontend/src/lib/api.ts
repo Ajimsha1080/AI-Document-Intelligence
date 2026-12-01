@@ -176,14 +176,21 @@ function getFieldSection(name: string): "identity" | "company" | "dates" | "fina
 
 // Convert Backend Document JSON to frontend DocumentItem
 export function mapBackendDocumentToItem(doc: any): DocumentItem {
-  // Use document_type_code from API
-  const typeCode = (doc.document_type_code || doc.document_type?.code || "emirates_id") as DocumentTypeCode;
+  // Use document_type_code from API; default unclassified docs cleanly to "unknown"
+  const rawTypeCode = doc.document_type_code || doc.document_type?.code || "unknown";
+  const typeCode = rawTypeCode as DocumentTypeCode;
   const isEid = typeCode === "emirates_id";
   const isLicense = typeCode === "uae_trade_license";
   const isInvoice = typeCode === "commercial_invoice";
 
-  let typeNameEn = "UAE Sovereign Document";
-  let typeNameAr = "مستند سيادي إماراتي";
+  let typeNameEn =
+    typeCode === "unknown"
+      ? "General Business Document"
+      : formatFieldNameEn(String(typeCode));
+  let typeNameAr =
+    typeCode === "unknown"
+      ? "مستند أعمال عام"
+      : String(typeCode);
   if (isEid) {
     typeNameEn = "UAE Identity Card (Emirates ID)";
     typeNameAr = "بطاقة الهوية الإماراتية";

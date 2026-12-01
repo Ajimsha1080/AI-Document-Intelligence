@@ -75,29 +75,30 @@ async def upload_document(
     client_ip = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "unknown")
 
-    # 2. Resolve document type if specified (400 if unknown)
+    # 2. Resolve document type if specified (400 if unknown; "auto" triggers auto-classification)
     KNOWN_SYSTEM_DOC_TYPES = {"emirates_id", "uae_trade_license", "commercial_invoice"}
     doc_type_id = None
-    if document_type_code:
+    normalized_type_code = (document_type_code or "").strip()
+    if normalized_type_code and normalized_type_code.lower() != "auto":
         stmt = select(DocumentType).where(
             and_(
                 DocumentType.tenant_id == actor.tenant_id,
-                DocumentType.code == document_type_code
+                DocumentType.code == normalized_type_code
             )
         )
         res = await db.execute(stmt)
         dt = res.scalar_one_or_none()
         if not dt:
-            if document_type_code not in KNOWN_SYSTEM_DOC_TYPES:
+            if normalized_type_code not in KNOWN_SYSTEM_DOC_TYPES:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Unknown document_type_code '{document_type_code}' for this tenant"
+                    detail=f"Unknown document_type_code '{normalized_type_code}' for this tenant"
                 )
             dt = DocumentType(
                 tenant_id=actor.tenant_id,
-                code=document_type_code,
-                name_en=document_type_code.replace("_", " ").title(),
-                name_ar=document_type_code,
+                code=normalized_type_code,
+                name_en=normalized_type_code.replace("_", " ").title(),
+                name_ar=normalized_type_code,
                 schema_definition={}
             )
             db.add(dt)
@@ -331,18 +332,20 @@ async def get_document(
     )
     validations = val_res.scalars().all()
 
-    # Determine real page count (especially for multi-page PDFs with missing DB page rows)
+    # Determine real page count across PDF, multi-frame images, Office docs, and text documents
     real_page_count = len(pages) if pages else 1
-    if (doc.mime_type == "application/pdf" or (doc.file_name and doc.file_name.lower().endswith(".pdf"))):
-        try:
-            import pypdfium2 as pdfium
-            pdf_bytes = storage_service.get_document_bytes(doc.storage_path)
-            if pdf_bytes and pdf_bytes.startswith(b"%PDF"):
-                pdf_doc = pdfium.PdfDocument(pdf_bytes)
-                if len(pdf_doc) > 0:
-                    real_page_count = len(pdf_doc)
-        except Exception:
-            pass
+    try:
+        from app.services.document_text_extractor import get_document_page_count
+        doc_bytes = storage_service.get_document_bytes(doc.storage_path)
+        if doc_bytes:
+            detected_count = get_document_page_count(
+                doc_bytes,
+                mime_type=doc.mime_type,
+                filename=doc.file_name or "",
+            )
+            real_page_count = max(real_page_count, detected_count)
+    except Exception:
+        pass
 
     if len(pages) < real_page_count:
         existing_nums = {p.page_number for p in pages}
@@ -503,27 +506,29 @@ async def get_document_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
     content = storage_service.get_document_bytes(doc.storage_path)
-    if content.startswith(b"%PDF") or (doc.mime_type and doc.mime_type == "application/pdf"):
-        import pypdfium2 as pdfium
-        try:
-            pdf = pdfium.PdfDocument(content)
-            if len(pdf) == 0:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="PDF has no pages")
-            page_idx = min(page - 1, len(pdf) - 1)
-            pil_image = pdf[page_idx].render(scale=2.5).to_pil()
-            buf = io.BytesIO()
-            pil_image.save(buf, format="PNG")
-            return Response(
-                content=buf.getvalue(),
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=60"}
-            )
-        except HTTPException:
-            raise
-        except Exception:
-            return Response(content=content, media_type=doc.mime_type)
+    from app.services.document_text_extractor import render_document_page_png
 
-    return Response(content=content, media_type=doc.mime_type or "image/png")
+    try:
+        png_bytes, _, _ = render_document_page_png(
+            content,
+            page=page,
+            mime_type=doc.mime_type,
+            filename=doc.file_name or "",
+        )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=60"}
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(ve))
+    except Exception:
+        if doc.mime_type and doc.mime_type.startswith("image/"):
+            return Response(content=content, media_type=doc.mime_type)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unable to render preview for this document"
+        )
 
 @router.delete("/{id}")
 async def delete_document(
