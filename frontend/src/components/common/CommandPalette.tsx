@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useApp, ScreenId } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import {
   Search,
   FileText,
@@ -31,15 +32,16 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const listRef = useRef<HTMLDivElement>(null);
 
   const navCommands = useMemo(() => [
-    { id: "command", label: "Inbox & Command Center", labelAr: "صندوق الوارد ومركز العمليات", icon: FileText, screen: "command" as ScreenId, desc: "Real-time document feed and throughput metrics" },
-    { id: "review", label: "Review Queue (HITL)", labelAr: "طابور المراجعة والتدقيق", icon: CheckSquare, screen: "review" as ScreenId, desc: "Human-in-the-loop field validation and visual bounding boxes" },
-    { id: "ask", label: "Ask Documents (Sovereign RAG)", labelAr: "استعلام المستندات (الذكاء السيادي)", icon: Sparkles, screen: "ask" as ScreenId, desc: "Grounded conversational query across approved archives" },
-    { id: "schemas", label: "Document Types & Schemas", labelAr: "أنواع المستندات والمخططات", icon: FileCode2, screen: "schemas" as ScreenId, desc: "Field extraction definitions, thresholds, and cross-checks" },
-    { id: "governance", label: "Audit, Access & Retention", labelAr: "سجل التدقيق والحوكمة", icon: History, screen: "governance" as ScreenId, desc: "Append-only audit trail, API keys and retention" },
-    { id: "team", label: "Team & Roles", labelAr: "فريق العمل والصلاحيات", icon: Users, screen: "team" as ScreenId, desc: "RBAC tenant members and API credential keys" },
-    { id: "welcome", label: "Getting Started", labelAr: "دليل البدء والمستندات التجريبية", icon: Shield, screen: "welcome" as ScreenId, desc: "A short tour of the workspace" },
-    { id: "landing", label: "Landing Showcase", labelAr: "صفحة العرض الرئيسية", icon: ArrowRight, screen: "landing" as ScreenId, desc: "Product overview" },
-  ], []);
+    { id: "command", label: "Inbox & Command Center", labelAr: "صندوق الوارد ومركز العمليات", icon: FileText, screen: "command" as ScreenId, desc: tx("Real-time document feed and throughput metrics") },
+    { id: "review", label: "Review Queue (HITL)", labelAr: "طابور المراجعة والتدقيق", icon: CheckSquare, screen: "review" as ScreenId, desc: tx("Human-in-the-loop field validation and visual bounding boxes") },
+    { id: "ask", label: "Ask Documents (Sovereign RAG)", labelAr: "استعلام المستندات (الذكاء السيادي)", icon: Sparkles, screen: "ask" as ScreenId, desc: tx("Grounded conversational query across approved archives") },
+    { id: "schemas", label: "Document Types & Schemas", labelAr: "أنواع المستندات والمخططات", icon: FileCode2, screen: "schemas" as ScreenId, desc: tx("Field extraction definitions, thresholds, and cross-checks") },
+    { id: "governance", label: "Audit, Access & Retention", labelAr: "سجل التدقيق والحوكمة", icon: History, screen: "governance" as ScreenId, desc: tx("Append-only audit trail, API keys and retention") },
+    { id: "team", label: "Team & Roles", labelAr: "فريق العمل والصلاحيات", icon: Users, screen: "team" as ScreenId, desc: tx("RBAC tenant members and API credential keys") },
+    { id: "welcome", label: "Getting Started", labelAr: "دليل البدء والمستندات التجريبية", icon: Shield, screen: "welcome" as ScreenId, desc: tx("A short tour of the workspace") },
+    { id: "landing", label: "Landing Showcase", labelAr: "صفحة العرض الرئيسية", icon: ArrowRight, screen: "landing" as ScreenId, desc: tx("Product overview") },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- tx() depends on the language
+  ], [language]);
 
   const filteredNav = useMemo(
     () =>
@@ -162,12 +164,12 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
           />
           <div className="flex items-center gap-2 shrink-0">
             <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 text-[10px] font-semibold tracking-wider text-zinc-400 dark:text-zinc-500 bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700/80 rounded-md">
-              ESC
+              {tx("ESC")}
             </kbd>
             <button
               onClick={onClose}
               className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
-              aria-label="Close Command Palette"
+              aria-label={tx("Close Command Palette")}
             >
               <X className="w-4 h-4" />
             </button>
@@ -285,7 +287,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                       <div className="flex items-center gap-2 shrink-0">
                         {isSelected ? (
                           <span className="text-[10px] font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1">
-                            Jump <CornerDownLeft className="w-3 h-3" />
+                            {tx("Jump")} <CornerDownLeft className="w-3 h-3" />
                           </span>
                         ) : (
                           <ArrowRight className="w-3.5 h-3.5 text-zinc-300 dark:text-zinc-600 opacity-0 group-hover:opacity-100 transition" />
@@ -338,7 +340,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                         <div className="flex flex-col min-w-0">
                           <span className="font-semibold truncate">{d.fileName}</span>
                           <span className="text-[11px] text-zinc-400 dark:text-zinc-500 font-medium truncate">
-                            {d.referenceNumber} · {d.documentTypeNameEn || d.documentType}
+                            {d.referenceNumber} · {(language === "ar" ? d.documentTypeNameAr : d.documentTypeNameEn) || d.documentType}
                           </span>
                         </div>
                       </div>
@@ -389,25 +391,25 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
               <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-mono text-[9px] shadow-2xs">
                 ↓
               </kbd>
-              <span>navigate</span>
+              <span>{tx("navigate")}</span>
             </span>
             <span className="inline-flex items-center gap-1.5">
               <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-mono text-[9px] shadow-2xs">
                 ↵
               </kbd>
-              <span>select</span>
+              <span>{tx("select")}</span>
             </span>
             <span className="hidden sm:inline-flex items-center gap-1.5">
               <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-mono text-[9px] shadow-2xs">
-                esc
+                {tx("esc")}
               </kbd>
-              <span>close</span>
+              <span>{tx("close")}</span>
             </span>
           </div>
 
           <div className="flex items-center gap-1.5 font-medium text-zinc-400 dark:text-zinc-500">
             <Shield className="w-3.5 h-3.5" />
-            <span>UAE Sovereign Gateway</span>
+            <span>{tx("UAE Sovereign Gateway")}</span>
           </div>
         </div>
       </div>

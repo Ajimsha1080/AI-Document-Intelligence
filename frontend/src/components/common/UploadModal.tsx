@@ -2,6 +2,7 @@
 
 import React, { useState, useRef } from "react";
 import { useApp } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import { api } from "@/lib/api";
 import { UploadCloud, FileText, CheckCircle2, X, Loader2 } from "lucide-react";
 
@@ -22,9 +23,9 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
   if (!isOpen) return null;
 
   const fallbackTypes = [
-    { id: "emirates_id", label: "Emirates ID" },
-    { id: "uae_trade_license", label: "Trade License" },
-    { id: "commercial_invoice", label: "Commercial Invoice" },
+    { id: "emirates_id", label: tx("Emirates ID") },
+    { id: "uae_trade_license", label: tx("Trade License") },
+    { id: "commercial_invoice", label: tx("Commercial Invoice") },
   ];
 
   const schemaOptions =
@@ -155,7 +156,7 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
           </div>
           <button
             type="button"
-            aria-label="Close"
+            aria-label={tx("Close")}
             onClick={onClose}
             disabled={isUploading}
             className="p-1 rounded-md text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
@@ -219,7 +220,7 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
 
           <p className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
             {isUploading
-              ? uploadStatusText || `Uploading... ${uploadProgress}%`
+              ? uploadStatusText || tx("Uploading... {0}%", uploadProgress)
               : language === "ar"
               ? "اسحب المستند هنا أو اضغط للاختيار"
               : "Drag & drop document here, or click to browse"}
@@ -243,7 +244,7 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
         <div className="flex items-center justify-between text-xs text-zinc-400 pt-2 border-t border-zinc-100 dark:border-zinc-800">
           <span className="flex items-center gap-1.5 text-zinc-900 dark:text-zinc-100 font-semibold">
             <CheckCircle2 className="w-3.5 h-3.5" />
-            Processed on this server
+            {tx("Processed on this server")}
           </span>
         </div>
       </div>

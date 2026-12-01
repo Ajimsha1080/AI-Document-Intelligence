@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { useApp } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/common/LanguageSwitcher";
 import { Search, Plus, Sparkles, Menu, LogOut, Moon, Sun } from "lucide-react";
 
@@ -30,7 +31,7 @@ export function Header() {
           type="button"
           onClick={() => setIsMobileMenuOpen(true)}
           className="md:hidden p-1.5 -ml-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-lg transition shrink-0"
-          aria-label="Open Navigation Menu"
+          aria-label={tx("Open Navigation Menu")}
         >
           <Menu className="w-5 h-5" />
         </button>
@@ -76,7 +77,7 @@ export function Header() {
           type="button"
           onClick={() => setIsCommandPaletteOpen(true)}
           className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-          aria-label="Open Search Command Palette"
+          aria-label={tx("Open Search Command Palette")}
         >
           <Search className="w-4 h-4" />
         </button>
@@ -98,7 +99,7 @@ export function Header() {
           type="button"
           onClick={() => setCurrentScreen("ask")}
           className="h-9 px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs sm:text-sm font-medium text-zinc-700 dark:text-zinc-300 transition flex items-center gap-1.5 cursor-pointer"
-          title="Ask documents"
+          title={tx("Ask documents")}
         >
           <Sparkles className="w-4 h-4 text-zinc-900 dark:text-zinc-100" />
           <span className="hidden lg:inline">{ar ? "اسأل" : "Ask AI"}</span>

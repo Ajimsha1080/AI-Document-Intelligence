@@ -8,6 +8,8 @@ from app.core.config import settings
 # Engine setup
 engine = create_async_engine(
     settings.DATABASE_URL,
+    # Survives a database restart
+    pool_pre_ping=True,
     echo=False,
     future=True,
     # SQLite requires check_same_thread=False

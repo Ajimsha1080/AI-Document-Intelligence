@@ -11,6 +11,7 @@ import {
   ApiKeyItem,
 } from "@/types";
 import { api, DocumentStats } from "@/lib/api";
+import { setUiLanguage } from "@/lib/i18n";
 import { DEFAULT_STANDARD_SCHEMAS } from "@/lib/defaultSchemas";
 
 export type ScreenId =
@@ -107,6 +108,9 @@ interface AppContextType {
   isAuthenticated: boolean;
   isStarting: boolean;
   startDemo: () => Promise<void>;
+  /** False when the server only accepts accounts with a password. */
+  demoAvailable: boolean;
+  signIn: (email: string, password: string) => Promise<void>;
   currentUser: SystemUser | null;
   userRole: SystemUser["role"];
   logout: () => void;
@@ -167,6 +171,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [stats, setStats] = useState<DocumentStats | null>(null);
   const [documentsLoaded, setDocumentsLoaded] = useState<boolean>(false);
   const [isStarting, setIsStarting] = useState<boolean>(true);
+  const [demoAvailable, setDemoAvailable] = useState<boolean>(true);
   const [inboxFilter, setInboxFilter] = useState<"all" | DocumentStatus>("all");
   const [inboxTypeFilter, setInboxTypeFilter] = useState<string | null>(null);
 
@@ -300,12 +305,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSelectedDocumentId("");
   }, []);
 
-  const startDemo = useCallback(async () => {
-    setIsStarting(true);
-    try {
-      sessionStorage.removeItem(DEMO_EXITED);
-      await api.auth.startDemo();
-      setIsAuthenticated(true);
+  const loadWorkspace = useCallback(
+    async () => {
       await Promise.all([
         loadUserProfile(),
         refreshDocuments(),
@@ -315,21 +316,48 @@ export function AppProvider({ children }: { children: ReactNode }) {
         refreshApiKeys(),
         refreshTenantSettings(),
       ]);
-    } catch (err: any) {
-      clearSession();
-      showToast("error", err.message || "Could not start the demo", "تعذر بدء العرض التجريبي");
-    } finally {
-      setIsStarting(false);
-    }
-  }, [clearSession, loadUserProfile, refreshApiKeys, refreshAuditLogs, refreshDocuments, refreshSchemas, refreshTenantSettings, refreshUsers, showToast]);
+    },
+    [loadUserProfile, refreshApiKeys, refreshAuditLogs, refreshDocuments, refreshSchemas, refreshTenantSettings, refreshUsers]
+  );
+
+  const openSession = useCallback(
+    async (authenticate: () => Promise<void>) => {
+      setIsStarting(true);
+      try {
+        sessionStorage.removeItem(DEMO_EXITED);
+        await authenticate();
+        setIsAuthenticated(true);
+        await loadWorkspace();
+      } catch (err: any) {
+        clearSession();
+        showToast("error", err.message || "Could not open the workspace", "تعذر فتح مساحة العمل");
+      } finally {
+        setIsStarting(false);
+      }
+    },
+    [clearSession, loadWorkspace, showToast]
+  );
+
+  const startDemo = useCallback(() => openSession(() => api.auth.startDemo()), [openSession]);
+  const signIn = useCallback(
+    (email: string, password: string) => openSession(() => api.auth.signIn(email, password)),
+    [openSession]
+  );
 
   // Open the demo automatically, unless the visitor left it in this tab
   useEffect(() => {
     window.addEventListener("sanad:unauthorized", clearSession);
-    if (sessionStorage.getItem(DEMO_EXITED)) setIsStarting(false);
-    else startDemo();
+    const open = async () => {
+      const demo = await api.auth.demoAvailable();
+      setDemoAvailable(demo);
+      if (demo && !sessionStorage.getItem(DEMO_EXITED)) return startDemo();
+      // Without the demo, a session from an earlier visit continues until it expires
+      if (!demo && api.auth.getToken()) return openSession(async () => void (await api.auth.getMe()));
+      setIsStarting(false);
+    };
+    open();
     return () => window.removeEventListener("sanad:unauthorized", clearSession);
-  }, [clearSession, startDemo]);
+  }, [clearSession, openSession, startDemo]);
 
   const logout = useCallback(() => {
     sessionStorage.setItem(DEMO_EXITED, "1");
@@ -614,6 +642,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return translationObj[language] || translationObj.en || key;
   };
 
+  setUiLanguage(language);
+
   return (
     <AppContext.Provider
       value={{
@@ -670,6 +700,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         isAuthenticated,
         isStarting,
         startDemo,
+        demoAvailable,
+        signIn,
         currentUser,
         userRole,
         logout,

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { useApp } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import { DocumentItem, DocumentStatus } from "@/types";
 import { api } from "@/lib/api";
 import { ArrowUpRight, CheckCircle2, AlertCircle, FileText, ChevronRight, Trash2, X } from "lucide-react";
@@ -144,7 +145,7 @@ export function CommandCenterScreen() {
 
   const handleDelete = async (docId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (confirm("Are you sure you want to hard delete this document and all extracted data?")) {
+    if (confirm(tx("Are you sure you want to hard delete this document and all extracted data?"))) {
       try {
         await deleteDocument(docId);
       } catch {
@@ -181,12 +182,12 @@ export function CommandCenterScreen() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/80 rounded-xl text-sm font-medium">
               {[
-                { id: "all", label: "All", count: totalCount },
-                { id: "needs_review", label: "Needs Review", count: needsReviewCount },
-                { id: "approved", label: "Approved", count: approvedCount },
-                { id: "processing", label: "Processing", count: processingCount },
-                { id: "rejected", label: "Rejected", count: rejectedCount },
-                { id: "failed", label: "Failed", count: failedCount },
+                { id: "all", label: tx("All"), count: totalCount },
+                { id: "needs_review", label: tx("Needs Review"), count: needsReviewCount },
+                { id: "approved", label: tx("Approved"), count: approvedCount },
+                { id: "processing", label: tx("Processing"), count: processingCount },
+                { id: "rejected", label: tx("Rejected"), count: rejectedCount },
+                { id: "failed", label: tx("Failed"), count: failedCount },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -206,7 +207,7 @@ export function CommandCenterScreen() {
                   type="button"
                   onClick={() => setInboxTypeFilter(null)}
                   className="ml-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                  title="Clear saved view filter"
+                  title={tx("Clear saved view filter")}
                 >
                   <span>{inboxTypeFilter.replace(/_/g, " ")}</span>
                   <X className="w-3 h-3" />
@@ -217,9 +218,9 @@ export function CommandCenterScreen() {
             <div className="hidden sm:flex items-center gap-2 text-xs sm:text-sm text-zinc-400">
               <span className="font-semibold bg-white dark:bg-zinc-900 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800">J</span>
               <span className="font-semibold bg-white dark:bg-zinc-900 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800">K</span>
-              <span>navigate</span>
+              <span>{tx("navigate")}</span>
               <span className="font-semibold bg-white dark:bg-zinc-900 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800">↵</span>
-              <span>open</span>
+              <span>{tx("open")}</span>
             </div>
           </div>
 
@@ -228,24 +229,24 @@ export function CommandCenterScreen() {
             <div className="overflow-x-auto">
               <div className="w-full min-w-0">
                 <div className="grid grid-cols-12 gap-3 px-4 sm:px-5 py-3.5 text-xs sm:text-sm font-semibold text-zinc-500 bg-zinc-50/80 dark:bg-zinc-950/60 border-b border-zinc-200 dark:border-zinc-800 uppercase tracking-wider">
-                  <span className="col-span-5 md:col-span-4">Document</span>
-                  <span className="col-span-4 md:col-span-3">Status</span>
-                  <span className="hidden sm:flex col-span-2">Confidence</span>
-                  <span className="col-span-3 sm:col-span-3 text-end">Action</span>
+                  <span className="col-span-5 md:col-span-4">{tx("Document")}</span>
+                  <span className="col-span-4 md:col-span-3">{tx("Status")}</span>
+                  <span className="hidden sm:flex col-span-2">{tx("Confidence")}</span>
+                  <span className="col-span-3 sm:col-span-3 text-end">{tx("Action")}</span>
                 </div>
 
                 <div className="divide-y divide-zinc-100 dark:divide-zinc-800/60">
                   {filteredDocuments.length === 0 ? (
                     <div className="p-16 text-center text-zinc-400 text-sm flex flex-col items-center gap-3">
                       <FileText className="w-10 h-10 text-zinc-300 dark:text-zinc-700" />
-                      <span className="font-medium text-base">{documentsLoaded ? "No documents here." : "Loading documents..."}</span>
+                      <span className="font-medium text-base">{documentsLoaded ? tx("No documents here.") : tx("Loading documents...")}</span>
                       {userRole !== "viewer" && documentsLoaded && (
                         <button
                           type="button"
                           onClick={() => setIsUploadModalOpen(true)}
                           className="mt-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:underline"
                         >
-                          + Upload a document
+                          {tx("+ Upload a document")}
                         </button>
                       )}
                     </div>
@@ -271,7 +272,7 @@ export function CommandCenterScreen() {
                               {doc.fileName}
                             </span>
                             <span className="text-xs text-zinc-400 font-medium truncate">
-                              {doc.referenceNumber} · {doc.documentTypeNameEn}
+                              {doc.referenceNumber} · {language === "ar" ? doc.documentTypeNameAr || doc.documentTypeNameEn : doc.documentTypeNameEn}
                             </span>
                           </div>
 
@@ -307,7 +308,7 @@ export function CommandCenterScreen() {
                               onClick={() => handleOpenReview(doc.id)}
                               className="px-2.5 py-1 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-semibold hover:opacity-90 transition text-xs flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer"
                             >
-                              Review
+                              {tx("Review")}
                               <ArrowUpRight className="w-3 h-3" />
                             </button>
                             {userRole === "admin" && (
@@ -315,7 +316,7 @@ export function CommandCenterScreen() {
                                 type="button"
                                 onClick={(e) => handleDelete(doc.id, e)}
                                 className="p-1 text-zinc-400 hover:text-rose-600 transition shrink-0 cursor-pointer"
-                                title="Delete document"
+                                title={tx("Delete document")}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -343,7 +344,7 @@ export function CommandCenterScreen() {
                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getStatusBadge(selectedDoc.status).chip}`}>
                   {getStatusBadge(selectedDoc.status).text}
                 </span>
-                <span className="text-xs text-zinc-500">{selectedDoc.documentTypeNameEn}</span>
+                <span className="text-xs text-zinc-500">{language === "ar" ? selectedDoc.documentTypeNameAr || selectedDoc.documentTypeNameEn : selectedDoc.documentTypeNameEn}</span>
               </div>
             </div>
 
@@ -352,16 +353,16 @@ export function CommandCenterScreen() {
               <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex flex-col gap-1">
                 <span className="font-bold flex items-center gap-1">
                   <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                  {selectedDoc.validationErrors.length} Issue(s) Requiring Attention
+                  {selectedDoc.validationErrors.length} {tx("Issue(s) Requiring Attention")}
                 </span>
                 <span className="text-amber-800 dark:text-amber-300 text-[11px] leading-relaxed">
-                  {selectedDoc.validationErrors[0].messageEn}
+                  {language === "ar" ? selectedDoc.validationErrors[0].messageAr : selectedDoc.validationErrors[0].messageEn}
                 </span>
               </div>
             ) : (selectedDoc.validationResults || []).length > 0 ? (
               <div className="p-3 rounded-lg bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 text-xs flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-                <span>All validation rules passed.</span>
+                <span>{tx("All validation rules passed.")}</span>
               </div>
             ) : null}
 
@@ -369,9 +370,9 @@ export function CommandCenterScreen() {
             <div className="flex flex-col border border-zinc-200 dark:border-zinc-800 rounded-lg overflow-hidden text-xs divide-y divide-zinc-100 dark:divide-zinc-800">
               {(selectedDoc.fields || []).slice(0, 4).map((f) => (
                 <div key={f.id} className="p-2.5 flex items-center justify-between gap-2">
-                  <span className="text-zinc-500">{f.nameEn}</span>
+                  <span className="text-zinc-500">{language === "ar" ? f.nameAr : f.nameEn}</span>
                   <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate max-w-[140px]">
-                    {f.value || "Not found"}
+                    {f.value || tx("Not found")}
                   </span>
                 </div>
               ))}
@@ -379,7 +380,7 @@ export function CommandCenterScreen() {
 
             {/* Timeline */}
             <div className="flex flex-col gap-2 text-xs">
-              <span className="font-semibold text-zinc-500 text-[11px] uppercase tracking-wider">Audit Timeline</span>
+              <span className="font-semibold text-zinc-500 text-[11px] uppercase tracking-wider">{tx("Audit Timeline")}</span>
               <div className="space-y-1.5 text-[11px] text-zinc-500 font-medium">
                 {(() => {
                   const docLogs = auditLogs
@@ -391,7 +392,7 @@ export function CommandCenterScreen() {
                         <span className="text-zinc-400 shrink-0">
                           {l.timestamp ? new Date(l.timestamp).toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "--:--"}
                         </span>
-                        <span className="truncate">{l.action.replace(/_/g, " ")}</span>
+                        <span className="truncate">{tx(l.action.replace(/_/g, " "))}</span>
                       </div>
                     ));
                   }
@@ -403,7 +404,7 @@ export function CommandCenterScreen() {
                             ? new Date(selectedDoc.uploadedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                             : "--:--"}
                         </span>
-                        <span>Uploaded</span>
+                        <span>{tx("Uploaded")}</span>
                       </div>
                       <div className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
@@ -411,7 +412,7 @@ export function CommandCenterScreen() {
                             ? new Date(selectedDoc.processedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                             : "--:--"}
                         </span>
-                        <span>Status: {selectedDoc.status.replace(/_/g, " ")}</span>
+                        <span>{tx("Status:")} {tx(selectedDoc.status.replace(/_/g, " "))}</span>
                       </div>
                     </>
                   );
@@ -426,7 +427,7 @@ export function CommandCenterScreen() {
                 onClick={() => handleOpenReview(selectedDoc.id)}
                 className="w-full py-2.5 px-4 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-semibold text-xs hover:opacity-90 transition flex items-center justify-center gap-1.5 shadow-xs"
               >
-                <span>Open in Review Workspace</span>
+                <span>{tx("Open in Review Workspace")}</span>
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>

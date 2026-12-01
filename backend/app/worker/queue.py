@@ -71,6 +71,15 @@ def enqueue_document_job(document_id: str, tenant_id: str) -> Optional[str]:
     Returns job_id or None.
     """
     queue = get_job_queue()
+    if queue and settings.ENVIRONMENT.lower() != "production":
+        try:
+            from rq import Worker
+            if not Worker.count(queue=queue):
+                # A Redis without our worker (e.g. another project's): the job would wait forever
+                logger.info("No worker is listening. Processing in this process instead.")
+                queue = None
+        except Exception:
+            queue = None
     if queue:
         try:
             from rq import Retry

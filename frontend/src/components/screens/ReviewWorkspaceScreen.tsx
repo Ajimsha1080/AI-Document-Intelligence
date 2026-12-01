@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useApp } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import { ExtractedField } from "@/types";
 import { api } from "@/lib/api";
 import { downloadBlob } from "@/lib/utils";
@@ -9,6 +10,7 @@ import { ArrowLeft, CheckCircle2, AlertTriangle, RotateCw, Check, X, Download } 
 
 export function ReviewWorkspaceScreen() {
   const {
+    language,
     documents,
     selectedDocumentId,
     setSelectedDocumentId,
@@ -190,6 +192,7 @@ export function ReviewWorkspaceScreen() {
     passed: false,
     severity: e.severity,
     message: e.messageEn,
+    messageAr: e.messageAr,
   }));
   const passedChecksCount = validationResults.filter((c: any) => c.passed).length;
   const failedErrorChecks = validationResults.filter((c: any) => !c.passed && c.severity === "error");
@@ -324,12 +327,12 @@ export function ReviewWorkspaceScreen() {
   if (!doc) {
     return (
       <div className="p-12 text-center text-zinc-500 flex flex-col items-center gap-3">
-        <span>No document selected for review.</span>
+        <span>{tx("No document selected for review.")}</span>
         <button
           onClick={() => setCurrentScreen("command")}
           className="px-4 py-2 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 rounded-lg text-xs font-semibold"
         >
-          Return to Inbox
+          {tx("Return to Inbox")}
         </button>
       </div>
     );
@@ -345,7 +348,7 @@ export function ReviewWorkspaceScreen() {
             className="flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Inbox</span>
+            <span>{tx("Inbox")}</span>
           </button>
           <span className="text-zinc-300 dark:text-zinc-700">/</span>
           <span className="font-bold text-sm text-zinc-900 dark:text-zinc-100 truncate max-w-xs">
@@ -361,14 +364,14 @@ export function ReviewWorkspaceScreen() {
                 : "bg-zinc-100 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-300"
             }`}
           >
-            {currentDoc.status.replace(/_/g, " ")}
+            {tx(currentDoc.status.replace(/_/g, " "))}
           </span>
         </div>
 
         {/* Queue Navigator */}
         <div className="flex items-center gap-3 text-xs text-zinc-500">
           <span>
-            {currentIndex >= 0 ? `${currentIndex + 1} of ${needsReviewList.length} in queue` : "All documents"}
+            {currentIndex >= 0 ? tx("{0} of {1} in queue", currentIndex + 1, needsReviewList.length) : tx("All documents")}
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -397,7 +400,7 @@ export function ReviewWorkspaceScreen() {
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
             <div className="flex items-center gap-2">
               <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                Page {currentPage} of {totalPages}
+                {tx("Page")} {currentPage} {tx("of")} {totalPages}
               </span>
               {totalPages > 1 && (
                 <div className="flex items-center gap-1">
@@ -406,12 +409,12 @@ export function ReviewWorkspaceScreen() {
                     disabled={currentPage <= 1}
                     onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                     className="px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer font-semibold"
-                    title="Previous page (Left Arrow)"
+                    title={tx("Previous page (Left Arrow)")}
                   >
-                    ‹ Prev
+                    {tx("‹ Prev")}
                   </button>
                   <select
-                    aria-label="Jump to page"
+                    aria-label={tx("Jump to page")}
                     value={currentPage}
                     onChange={(e) => setCurrentPage(Number(e.target.value))}
                     className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs cursor-pointer"
@@ -427,9 +430,9 @@ export function ReviewWorkspaceScreen() {
                     disabled={currentPage >= totalPages}
                     onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                     className="px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer font-semibold"
-                    title="Next page (Right Arrow)"
+                    title={tx("Next page (Right Arrow)")}
                   >
-                    Next ›
+                    {tx("Next ›")}
                   </button>
                 </div>
               )}
@@ -441,14 +444,14 @@ export function ReviewWorkspaceScreen() {
                 className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
               >
                 <RotateCw className="w-3 h-3" />
-                <span>Rotate</span>
+                <span>{tx("Rotate")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setRotation(0)}
                 className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
               >
-                Fit
+                {tx("Fit")}
               </button>
               {canReview && (
                 <button
@@ -466,10 +469,10 @@ export function ReviewWorkspaceScreen() {
                     }
                   }}
                   className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer"
-                  title="Download original file"
+                  title={tx("Download original file")}
                 >
                   <Download className="w-3 h-3" />
-                  <span>Original</span>
+                  <span>{tx("Original")}</span>
                 </button>
               )}
               {(["csv", "json"] as const).map((format) => (
@@ -478,7 +481,7 @@ export function ReviewWorkspaceScreen() {
                   type="button"
                   onClick={() => handleExport(format)}
                   className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 uppercase cursor-pointer"
-                  title={`Export extracted fields as ${format.toUpperCase()}`}
+                  title={tx("Export extracted fields as {0}", format.toUpperCase())}
                 >
                   {format}
                 </button>
@@ -489,7 +492,7 @@ export function ReviewWorkspaceScreen() {
           {/* Canvas Area with Real Document & Bounding Boxes */}
           <div className="flex-1 p-6 flex items-center justify-center overflow-auto min-h-[440px] bg-zinc-50/50 dark:bg-zinc-950/40">
             {isLoadingFile ? (
-              <div className="text-xs text-zinc-400 animate-pulse">Loading document...</div>
+              <div className="text-xs text-zinc-400 animate-pulse">{tx("Loading document...")}</div>
             ) : blobUrl ? (
               <div
                 style={{ transform: `rotate(${rotation}deg)` }}
@@ -527,14 +530,14 @@ export function ReviewWorkspaceScreen() {
                           ? "border-2 border-dashed border-amber-500 bg-amber-500/10 z-10"
                           : "border border-zinc-400/80 bg-zinc-400/10 hover:bg-zinc-400/25 z-10"
                       }`}
-                      title={`${field.nameEn}: ${field.value || "Not found"}`}
+                      title={`${language === "ar" ? field.nameAr : field.nameEn}: ${field.value || "Not found"}`}
                     />
                   );
                 })}
               </div>
             ) : (
               <div className="text-xs text-zinc-400 p-8 border border-dashed border-zinc-300 dark:border-zinc-700 rounded-xl text-center">
-                <span>{previewError || "Preview unavailable for this document."}</span>
+                <span>{previewError || tx("Preview unavailable for this document.")}</span>
               </div>
             )}
           </div>
@@ -543,15 +546,15 @@ export function ReviewWorkspaceScreen() {
           <div className="p-3 bg-white dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-4 text-xs text-zinc-500">
             <span className="flex items-center gap-1.5">
               <span className="w-3 h-3 rounded-sm border-2 border-zinc-900 dark:border-white" />
-              Selected field
+              {tx("Selected field")}
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-3 h-3 rounded-sm border-2 border-dashed border-amber-500" />
-              Needs attention
+              {tx("Needs attention")}
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-3 h-3 rounded-sm border border-zinc-400" />
-              Read confidently
+              {tx("Read confidently")}
             </span>
           </div>
         </section>
@@ -562,17 +565,17 @@ export function ReviewWorkspaceScreen() {
           {isProcessing ? (
             <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
               <RotateCw className="w-4 h-4 animate-spin shrink-0 text-zinc-900 dark:text-zinc-100" />
-              <span>Reading the document and running checks...</span>
+              <span>{tx("Reading the document and running checks...")}</span>
             </div>
           ) : isRejected ? (
             <div className="m-4 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center gap-2 text-rose-900 dark:text-rose-200 text-xs font-semibold">
               <X className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-              <span>This document was rejected. You can reprocess it to review it again.</span>
+              <span>{tx("This document was rejected. You can reprocess it to review it again.")}</span>
             </div>
           ) : isFailed ? (
             <div className="m-4 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center gap-2 text-rose-900 dark:text-rose-200 text-xs font-semibold">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Processing failed. Try reprocessing the document.</span>
+              <span>{tx("Processing failed. Try reprocessing the document.")}</span>
             </div>
           ) : hasFailedErrors ? (
             <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col gap-2.5">
@@ -580,12 +583,12 @@ export function ReviewWorkspaceScreen() {
                 <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
                 <div className="flex flex-col">
                   <span className="font-bold text-xs text-amber-900 dark:text-amber-200">
-                    Validation Checks Require Attention
+                    {tx("Validation Checks Require Attention")}
                   </span>
                   <div className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 space-y-1">
                     {(failedErrorChecks.length > 0 ? failedErrorChecks : (currentDoc.validationErrors || [])).map((err: any, i: number) => (
                       <p key={i} className="leading-relaxed">
-                        • {err.message || err.messageEn || err.ruleName}
+                        • {(language === "ar" && err.messageAr) || err.message || err.messageEn || err.ruleName}
                       </p>
                     ))}
                   </div>
@@ -601,7 +604,7 @@ export function ReviewWorkspaceScreen() {
                     }}
                     className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   >
-                    Edit field
+                    {tx("Edit field")}
                   </button>
                 )}
               </div>
@@ -609,24 +612,24 @@ export function ReviewWorkspaceScreen() {
           ) : isApproved ? (
             <div className="m-4 p-4 rounded-xl bg-zinc-100 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 flex items-center gap-2 text-zinc-900 dark:text-zinc-100 text-xs font-semibold">
               <CheckCircle2 className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-              <span>Approved and recorded in the audit log.</span>
+              <span>{tx("Approved and recorded in the audit log.")}</span>
             </div>
           ) : null}
 
           {/* Fields List */}
           <div className="px-4 py-2 border-b border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between text-xs">
-            <span className="font-bold text-zinc-900 dark:text-zinc-100">Extracted Fields</span>
-            <span className="text-zinc-400 text-[11px]">{canEdit ? "Click to highlight and edit" : "Click to highlight"}</span>
+            <span className="font-bold text-zinc-900 dark:text-zinc-100">{tx("Extracted Fields")}</span>
+            <span className="text-zinc-400 text-[11px]">{canEdit ? tx("Click to highlight and edit") : tx("Click to highlight")}</span>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 divide-y divide-zinc-100 dark:divide-zinc-800/60">
             {isLoadingDetails && !detailedDoc ? (
               <div className="p-8 text-center text-xs text-zinc-400 animate-pulse">
-                Loading fields...
+                {tx("Loading fields...")}
               </div>
             ) : (currentDoc.fields || []).length === 0 ? (
               <div className="p-8 text-center text-xs text-zinc-400">
-                No fields extracted for this document.
+                {tx("No fields extracted for this document.")}
               </div>
             ) : (
               (currentDoc.fields || []).map((field: any) => {
@@ -648,7 +651,7 @@ export function ReviewWorkspaceScreen() {
                   }`}
                 >
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-zinc-500">{field.nameEn}</span>
+                    <span className="font-medium text-zinc-500">{language === "ar" ? field.nameAr : field.nameEn}</span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                         field.isCorrected
@@ -658,7 +661,7 @@ export function ReviewWorkspaceScreen() {
                           : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
                       }`}
                     >
-                      {field.isCorrected ? "Fixed" : `${confPct}%`}
+                      {field.isCorrected ? tx("Fixed") : `${confPct}%`}
                     </span>
                   </div>
 
@@ -675,7 +678,7 @@ export function ReviewWorkspaceScreen() {
                         }}
                         maxLength={1000}
                         dir="auto"
-                        aria-label={field.nameEn}
+                        aria-label={language === "ar" ? field.nameAr : field.nameEn}
                         className="flex-1 px-2.5 py-1 text-xs border border-zinc-300 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-900 outline-none focus:ring-1 focus:ring-zinc-900 font-medium"
                       />
                       <button
@@ -696,7 +699,7 @@ export function ReviewWorkspaceScreen() {
                   ) : (
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">
-                        {field.value || <span className="text-zinc-400 italic text-xs">Not found</span>}
+                        {field.value || <span className="text-zinc-400 italic text-xs">{tx("Not found")}</span>}
                       </span>
                       {canEdit && (
                         <button
@@ -707,7 +710,7 @@ export function ReviewWorkspaceScreen() {
                           }}
                           className="text-[11px] text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 font-medium"
                         >
-                          Edit
+                          {tx("Edit")}
                         </button>
                       )}
                     </div>
@@ -720,13 +723,13 @@ export function ReviewWorkspaceScreen() {
           {/* Validation Checks Summary */}
           <div className="p-4 bg-zinc-50 dark:bg-zinc-950/60 border-t border-zinc-200 dark:border-zinc-800 flex flex-col gap-2 text-xs">
             <div className="flex items-center justify-between font-bold text-zinc-700 dark:text-zinc-300">
-              <span>Validation Results</span>
+              <span>{tx("Validation Results")}</span>
               <span className="font-medium text-zinc-400">
-                {passedChecksCount} / {validationResults.length} Passed
+                {passedChecksCount} / {validationResults.length} {tx("Passed")}
               </span>
             </div>
             {validationResults.length === 0 ? (
-              <span className="text-zinc-400 text-[11px]">No validation checks run.</span>
+              <span className="text-zinc-400 text-[11px]">{tx("No validation checks run.")}</span>
             ) : (
               <div className="space-y-1.5 max-h-48 overflow-y-auto">
                 {validationResults.map((chk: any, i: number) => (
@@ -737,12 +740,12 @@ export function ReviewWorkspaceScreen() {
                         {chk.ruleName}
                       </span>
                       <span className={`font-semibold text-[10px] uppercase ${chk.passed ? "text-zinc-900 dark:text-zinc-100" : chk.severity === "warning" ? "text-amber-600" : "text-rose-600"}`}>
-                        {chk.passed ? "Passed" : chk.severity === "warning" ? "Warning" : "Failed"}
+                        {chk.passed ? tx("Passed") : chk.severity === "warning" ? tx("Warning") : tx("Failed")}
                       </span>
                     </div>
                     {chk.message && (
                       <p className="text-[10px] text-zinc-500 dark:text-zinc-400 pl-3">
-                        {chk.message}
+                        {(language === "ar" && chk.messageAr) || chk.message}
                       </p>
                     )}
                   </div>
@@ -754,15 +757,15 @@ export function ReviewWorkspaceScreen() {
           {canReprocess && (
             <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-2 text-xs">
               <select
-                aria-label="Document type"
+                aria-label={tx("Document type")}
                 value={newType}
                 onChange={(e) => setNewType(e.target.value)}
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
               >
-                <option value="auto">Detect type automatically</option>
+                <option value="auto">{tx("Detect type automatically")}</option>
                 {schemas.map((t) => (
                   <option key={t.code} value={t.code}>
-                    {t.nameEn}
+                    {language === "ar" ? t.nameAr || t.nameEn : t.nameEn}
                   </option>
                 ))}
               </select>
@@ -770,10 +773,10 @@ export function ReviewWorkspaceScreen() {
                 type="button"
                 onClick={handleReprocess}
                 className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
-                title="Reads the document again and replaces the fields, including corrections"
+                title={tx("Reads the document again and replaces the fields, including corrections")}
               >
                 <RotateCw className="w-3 h-3" />
-                <span>Reprocess</span>
+                <span>{tx("Reprocess")}</span>
               </button>
             </div>
           )}
@@ -788,7 +791,7 @@ export function ReviewWorkspaceScreen() {
                 disabled={isRejecting || !canReject}
                 className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 font-semibold text-xs transition disabled:opacity-50 cursor-pointer"
               >
-                {isRejected ? "Rejected" : "Reject Document"}
+                {isRejected ? tx("Rejected") : tx("Reject Document")}
               </button>
               <button
                 type="button"
@@ -807,18 +810,18 @@ export function ReviewWorkspaceScreen() {
                 {isProcessing ? (
                   <>
                     <RotateCw className="w-4 h-4 animate-spin" />
-                    <span>Processing...</span>
+                    <span>{tx("Processing...")}</span>
                   </>
                 ) : (
                   <>
                     <Check className="w-4 h-4" />
-                    <span>{isApproved ? "Approved" : isRejected ? "Rejected" : isFailed ? "Processing failed" : canApprove ? (hasFailedErrors ? "Force Approve (Admin)" : "Approve Document") : "Resolve Issues to Approve"}</span>
+                    <span>{isApproved ? tx("Approved") : isRejected ? tx("Rejected") : isFailed ? tx("Processing failed") : canApprove ? (hasFailedErrors ? tx("Force Approve (Admin)") : tx("Approve Document")) : tx("Resolve Issues to Approve")}</span>
                   </>
                 )}
               </button>
             </div>
             <div className="flex items-center justify-between text-[10px] text-zinc-400 font-medium">
-              <span>Hotkeys: <strong>A</strong> Approve · <strong>R</strong> Reject · <strong>E</strong> Edit</span>
+              <span>{tx("Hotkeys:")} <strong>A</strong> {tx("Approve ·")} <strong>R</strong> {tx("Reject ·")} <strong>E</strong> {tx("Edit")}</span>
             </div>
           </div>
           )}
@@ -830,7 +833,7 @@ export function ReviewWorkspaceScreen() {
           <form
             role="dialog"
             aria-modal="true"
-            aria-label="Reject document"
+            aria-label={tx("Reject document")}
             className="w-full max-w-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-2xl p-6 text-zinc-900 dark:text-zinc-100 flex flex-col gap-4"
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
@@ -838,25 +841,25 @@ export function ReviewWorkspaceScreen() {
               handleReject();
             }}
           >
-            <h2 className="font-bold text-base">Reject this document?</h2>
+            <h2 className="font-bold text-base">{tx("Reject this document?")}</h2>
             <label className="flex flex-col gap-1.5 text-xs font-semibold">
-              Reason
+              {tx("Reason")}
               <input
                 autoFocus
                 required
                 maxLength={500}
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
-                placeholder="e.g. Expired document"
+                placeholder={tx("e.g. Expired document")}
                 className="w-full px-3 py-2 text-xs font-normal border border-zinc-300 dark:border-zinc-700 rounded-lg bg-zinc-50 dark:bg-zinc-800"
               />
             </label>
             <div className="flex items-center justify-end gap-2.5">
               <button type="button" onClick={() => setIsRejectModalOpen(false)} className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-xs font-semibold">
-                Cancel
+                {tx("Cancel")}
               </button>
               <button type="submit" disabled={isRejecting || !rejectReason.trim()} className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold disabled:opacity-50">
-                {isRejecting ? "Rejecting..." : "Reject"}
+                {isRejecting ? tx("Rejecting...") : tx("Reject")}
               </button>
             </div>
           </form>
@@ -876,7 +879,7 @@ export function ReviewWorkspaceScreen() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-bold text-sm sm:text-base">
                 <AlertTriangle className="w-5 h-5 shrink-0" />
-                <span>Admin Force Approval</span>
+                <span>{tx("Admin Force Approval")}</span>
               </div>
               <button
                 type="button"
@@ -888,30 +891,30 @@ export function ReviewWorkspaceScreen() {
             </div>
 
             <p className="text-xs text-zinc-500 leading-relaxed">
-              This document has {failedErrorChecks.length || 1} unresolved error validation check(s). As an administrator, you can override validation and approve this document. This action is recorded in the audit log.
+              {tx("This document has")} {failedErrorChecks.length || 1} {tx("unresolved error validation check(s). As an administrator, you can override validation and approve this document. This action is recorded in the audit log.")}
             </p>
 
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 space-y-1">
               <span className="font-semibold block text-[11px] uppercase tracking-wider text-rose-800 dark:text-rose-200">
-                Failed Validation Checks:
+                {tx("Failed Validation Checks:")}
               </span>
               {(failedErrorChecks.length > 0 ? failedErrorChecks : (currentDoc.validationErrors || [])).map((chk: any, idx: number) => (
                 <div key={idx} className="flex items-start gap-1.5 text-[11px]">
                   <span className="font-bold">•</span>
-                  <span>{chk.ruleName || "Validation Check"}: {chk.message || chk.messageEn || "Failed rule check"}</span>
+                  <span>{chk.ruleName || tx("Validation Check")}: {(language === "ar" && chk.messageAr) || chk.message || chk.messageEn || tx("Failed rule check")}</span>
                 </div>
               ))}
             </div>
 
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                Audit Reason for Exception Approval
+                {tx("Audit Reason for Exception Approval")}
               </label>
               <input
                 type="text"
                 value={forceReason}
                 onChange={(e) => setForceReason(e.target.value)}
-                placeholder="e.g. Manual verification confirmed valid"
+                placeholder={tx("e.g. Manual verification confirmed valid")}
                 className="w-full px-3 py-2 text-xs border border-zinc-300 dark:border-zinc-700 rounded-lg bg-zinc-50 dark:bg-zinc-800 focus:outline-none focus:ring-1 focus:ring-zinc-900 dark:focus:ring-zinc-100"
               />
             </div>
@@ -922,7 +925,7 @@ export function ReviewWorkspaceScreen() {
                 onClick={() => setIsForceModalOpen(false)}
                 className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
               >
-                Cancel
+                {tx("Cancel")}
               </button>
               <button
                 type="button"
@@ -930,7 +933,7 @@ export function ReviewWorkspaceScreen() {
                 onClick={() => handleApprove(true)}
                 className="px-4 py-2 rounded-xl bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-semibold hover:opacity-90 transition disabled:opacity-50 flex items-center gap-1.5 shadow-xs cursor-pointer"
               >
-                {isApproving ? "Approving..." : "Confirm Force Approval"}
+                {isApproving ? tx("Approving...") : tx("Confirm Force Approval")}
               </button>
             </div>
           </div>

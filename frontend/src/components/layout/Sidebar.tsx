@@ -2,6 +2,7 @@
 
 import React from "react";
 import { useApp, ScreenId } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import {
   Inbox,
   CheckSquare,
@@ -40,14 +41,14 @@ export function Sidebar() {
   const navLinks = [
     {
       id: "command" as ScreenId,
-      label: "Inbox",
+      label: tx("Inbox"),
       labelAr: "صندوق الوارد",
       icon: Inbox,
       badge: totalCount > 0 ? totalCount : undefined,
     },
     {
       id: "review" as ScreenId,
-      label: "My review queue",
+      label: tx("My review queue"),
       labelAr: "طابور المراجعة",
       icon: CheckSquare,
       badge: needsReviewCount > 0 ? needsReviewCount : undefined,
@@ -55,31 +56,31 @@ export function Sidebar() {
     },
     {
       id: "ask" as ScreenId,
-      label: "Ask documents",
+      label: tx("Ask documents"),
       labelAr: "الاستعلام السيادي",
       icon: Sparkles,
     },
     {
       id: "schemas" as ScreenId,
-      label: "Document types",
+      label: tx("Document types"),
       labelAr: "أنواع المستندات",
       icon: FileCode2,
     },
     {
       id: "governance" as ScreenId,
-      label: "Audit & access",
+      label: tx("Audit & access"),
       labelAr: "التدقيق والحوكمة",
       icon: Shield,
     },
     {
       id: "team" as ScreenId,
-      label: "Team",
+      label: tx("Team"),
       labelAr: "فريق العمل",
       icon: Users,
     },
     {
       id: "welcome" as ScreenId,
-      label: "Getting started",
+      label: tx("Getting started"),
       labelAr: "دليل البدء",
       icon: Compass,
     },
@@ -107,9 +108,9 @@ export function Sidebar() {
   const navContent = (
     <>
       {/* Navigation Links */}
-      <nav aria-label="Main" className="flex-1 flex flex-col gap-1.5 overflow-y-auto">
+      <nav aria-label={tx("Main")} className="flex-1 flex flex-col gap-1.5 overflow-y-auto">
         <span className="px-3 pb-1 text-xs font-bold text-zinc-400 uppercase tracking-wider">
-          Workspace
+          {tx("Workspace")}
         </span>
 
         {visibleLinks.map((item) => {
@@ -153,7 +154,7 @@ export function Sidebar() {
         {/* Saved Views */}
         <div className="pt-5 flex flex-col gap-1">
           <span className="px-3 pb-1 text-xs font-bold text-zinc-400 uppercase tracking-wider">
-            Saved Views
+            {tx("Saved Views")}
           </span>
           <button
             onClick={() => {
@@ -193,7 +194,7 @@ export function Sidebar() {
           >
             <span className="flex items-center gap-2.5">
               <span className="w-1.5 h-1.5 rounded-full bg-zinc-950 dark:bg-zinc-100" />
-              <span>Landing Page</span>
+              <span>{tx("Landing Page")}</span>
             </span>
             <ArrowUpRight className="w-4 h-4 text-zinc-400" />
           </button>
@@ -205,14 +206,14 @@ export function Sidebar() {
         <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 text-xs sm:text-sm flex flex-col gap-1.5">
           <div className="flex items-center gap-2 font-bold text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm">
             <ShieldCheck className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-            <span>Local processing</span>
+            <span>{tx("Local processing")}</span>
           </div>
           <p className="text-[11px] sm:text-xs text-zinc-500 leading-snug">
-            Processing runs on this server. No document content is sent to outside services.
+            {tx("Processing runs on this server. No document content is sent to outside services.")}
           </p>
           <div className="pt-1.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs text-zinc-400 font-medium">
             <span>{activeTenant.tier.split(" ")[0]}</span>
-            <span className="text-zinc-900 dark:text-zinc-100 font-bold">Demo</span>
+            <span className="text-zinc-900 dark:text-zinc-100 font-bold">{tx("Demo")}</span>
           </div>
         </div>
       </div>
@@ -243,7 +244,7 @@ export function Sidebar() {
                 type="button"
                 onClick={() => setIsMobileMenuOpen(false)}
                 className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                aria-label="Close menu"
+                aria-label={tx("Close menu")}
               >
                 <X className="w-5 h-5" />
               </button>

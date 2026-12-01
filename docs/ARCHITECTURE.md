@@ -84,7 +84,8 @@ flowchart TD
    - Every single persistent table contains `tenant_id: UUID`.
    - `get_current_actor()` takes the tenant from the authenticated user or API key.
    - Every query filters on that tenant explicitly.
-2. **PostgreSQL Row-Level Security**: not implemented.
+2. **PostgreSQL Row-Level Security**:
+   - After authentication each transaction switches to the `docintel_app` role and sets `app.tenant_id`; policies on document tables hide other tenants' rows. System jobs (sweeper, retention) run as the owner.
 3. **Storage Isolation**:
    - Object storage paths are strictly prefixed: `/{tenant_id}/{document_id}/original{ext}`.
 

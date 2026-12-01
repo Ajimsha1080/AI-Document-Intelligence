@@ -706,3 +706,10 @@ async def test_masked_roles_do_not_see_file_names(api):
         r = await api.client.post("/api/v1/rag/query", headers=viewer, json={"query": q})
         assert r.status_code == 200 and "Salem" not in r.text
     assert "Salem" in (await api.client.get(f"/api/v1/documents/{doc_id}", headers=api.admin)).text
+
+
+async def test_model_answers_are_checked():
+    from app.services.rag.providers import has_content, numbers
+    assert not has_content("[1]") and has_content("60 days [1]")
+    assert numbers("AED 48,000.00") == numbers("٤٨٠٠٠ درهم") == {"48000"}
+    assert not numbers("within 45 days") <= numbers("60 days written notice")

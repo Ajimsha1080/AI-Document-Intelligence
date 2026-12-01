@@ -1,6 +1,6 @@
 # Sovereign UAE Document Intelligence Pipeline Evaluation Report
 
-**Evaluation Timestamp:** `2026-12-01 16:04:40Z`  
+**Evaluation Timestamp:** `2026-12-01 23:07:08Z`  
 **RAG embedding:** `FastEmbedMultilingualProvider` · RAG figures come from a small fixed set of 16 questions  
 **Matching:** strict (whole value, case-insensitive). All documents are synthetic, so real-world accuracy will differ.  
 **OCR Engine:** `tesseract`  
@@ -17,10 +17,10 @@
 | Metric | Measured Value | Clean Subset | Degraded Subset | Compliance Target |
 | :--- | :--- | :--- | :--- | :--- |
 | **Total Evaluated Documents** | `150` | `40` | `110` | ≥ 150 |
-| **Exact-Match Rate (All Fields)** | `78.7%` | `90.0%` | `74.5%` | Real-World Baseline |
-| **Average Extraction Confidence** | `88.3%` | `93.0%` | `86.6%` | Calibrated |
-| **Mean Latency / Doc** | `3049.2 ms` | - | - | < 2,500 ms |
-| **p95 Latency** | `4404.4 ms` | - | - | < 3,500 ms |
+| **Exact-Match Rate (All Fields)** | `85.3%` | `100.0%` | `80.0%` | Real-World Baseline |
+| **Average Extraction Confidence** | `90.5%` | `93.0%` | `89.5%` | Calibrated |
+| **Mean Latency / Doc** | `3066.7 ms` | - | - | < 2,500 ms |
+| **p95 Latency** | `7243.5 ms` | - | - | < 3,500 ms |
 | **Outbound Network Egress** | not measured by this harness | - | - | 0 |
 
 ---
@@ -31,7 +31,7 @@
 | :--- | :--- | :--- | :--- |
 | **Recall@5 (Hybrid Vector + Lexical)** | **100.0%** | ≥ 85.0% | PASSED |
 | **Mean Reciprocal Rank (MRR)** | **1.000** | ≥ 0.700 | PASSED |
-| **Citation Correctness** | **87.5%** | 100.0% | **FAILED** |
+| **Citation Correctness** | **100.0%** | 100.0% | PASSED |
 | **Correct 'Not Found' Rate** | **100.0%** | ≥ 90.0% | PASSED |
 | **Cross-Tenant Data Leakage** | **0.0%** | Strictly 0.0% | PASSED |
 
@@ -41,8 +41,8 @@
 
 | Document Type | Total Samples | Exact Matches | Exact-Match Rate |
 | :--- | :--- | :--- | :--- |
-| `emirates_id` | 100 | 77 | **77.0%** |
-| `uae_trade_license` | 25 | 19 | **76.0%** |
+| `emirates_id` | 100 | 86 | **86.0%** |
+| `uae_trade_license` | 25 | 20 | **80.0%** |
 | `commercial_invoice` | 25 | 22 | **88.0%** |
 
 ---
@@ -53,18 +53,18 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `company_name_ar` | 25 | **84.0%** | 100.0% | 80.0% |
 | `company_name_en` | 25 | **92.0%** | 100.0% | 90.0% |
-| `date_of_birth` | 100 | **96.0%** | 100.0% | 94.3% |
-| `expiry_date` | 125 | **92.8%** | 100.0% | 90.0% |
-| `id_number` | 100 | **92.0%** | 100.0% | 88.6% |
+| `date_of_birth` | 100 | **100.0%** | 100.0% | 100.0% |
+| `expiry_date` | 125 | **98.4%** | 100.0% | 97.8% |
+| `id_number` | 100 | **93.0%** | 100.0% | 90.0% |
 | `invoice_date` | 25 | **100.0%** | 100.0% | 100.0% |
 | `invoice_number` | 25 | **92.0%** | 100.0% | 90.0% |
-| `issuing_authority` | 25 | **84.0%** | 100.0% | 80.0% |
-| `license_number` | 25 | **92.0%** | 100.0% | 90.0% |
-| `name_ar` | 100 | **84.0%** | 86.7% | 82.9% |
-| `name_en` | 100 | **95.0%** | 100.0% | 92.9% |
-| `nationality` | 100 | **94.0%** | 100.0% | 91.4% |
-| `sex` | 100 | **93.0%** | 100.0% | 90.0% |
-| `supplier_name` | 25 | **92.0%** | 100.0% | 90.0% |
+| `issuing_authority` | 25 | **88.0%** | 100.0% | 85.0% |
+| `license_number` | 25 | **96.0%** | 100.0% | 95.0% |
+| `name_ar` | 100 | **93.0%** | 100.0% | 90.0% |
+| `name_en` | 100 | **99.0%** | 100.0% | 98.6% |
+| `nationality` | 100 | **99.0%** | 100.0% | 98.6% |
+| `sex` | 100 | **99.0%** | 100.0% | 98.6% |
+| `supplier_name` | 25 | **100.0%** | 100.0% | 100.0% |
 | `total_amount` | 25 | **96.0%** | 100.0% | 95.0% |
 | `trn` | 25 | **96.0%** | 100.0% | 95.0% |
 | `vat_amount` | 25 | **100.0%** | 100.0% | 100.0% |
@@ -77,21 +77,21 @@ Evaluates empirical accuracy vs predicted confidence:
 
 | Confidence Bucket | Total Predictions | Correct Predictions | Empirical Accuracy | Avg Predicted Conf |
 | :--- | :--- | :--- | :--- | :--- |
-| `0.90 - 1.00` | 812 | 802 | **98.8%** | 93.7% |
-| `0.80 - 0.89` | 74 | 67 | **90.5%** | 87.2% |
-| `0.70 - 0.79` | 16 | 15 | **93.8%** | 74.0% |
-| `0.50 - 0.69` | 14 | 13 | **92.9%** | 59.8% |
-| `< 0.50` | 59 | 5 | **8.5%** | 5.7% |
+| `0.90 - 1.00` | 834 | 829 | **99.4%** | 93.7% |
+| `0.80 - 0.89` | 77 | 73 | **94.8%** | 87.2% |
+| `0.70 - 0.79` | 22 | 19 | **86.4%** | 73.8% |
+| `0.50 - 0.69` | 19 | 16 | **84.2%** | 59.1% |
+| `< 0.50` | 23 | 5 | **21.7%** | 15.8% |
 
 ---
 
 ## 6. Latency Distribution
 
-- **Minimum (p0):** `1861.13 ms`
-- **Median (p50):** `2820.70 ms`
-- **Average (Mean):** `3049.17 ms`
-- **95th Percentile (p95):** `4404.35 ms`
-- **Maximum (p100):** `19947.46 ms`
+- **Minimum (p0):** `1121.06 ms`
+- **Median (p50):** `2409.66 ms`
+- **Average (Mean):** `3066.70 ms`
+- **95th Percentile (p95):** `7243.47 ms`
+- **Maximum (p100):** `13445.63 ms`
 
 ---
 

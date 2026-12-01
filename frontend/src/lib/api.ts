@@ -163,6 +163,36 @@ function formatFieldNameAr(name: string): string {
   return map[name] || name;
 }
 
+/** Arabic for the server's validation messages; unknown ones stay in English. */
+function validationArabic(rule: string, message: string, passed: boolean): string {
+  const field = (message.match(/'([a-z0-9_]+)'/) || [])[1];
+  const name = field ? `«${formatFieldNameAr(field)}»` : "";
+  const pick = (good: string, bad: string) => (passed ? good : bad);
+  if (rule.startsWith("REQUIRED_FIELD_")) return pick(`الحقل المطلوب ${name} موجود.`, `الحقل المطلوب ${name} غير موجود في المستند.`);
+  if (rule.startsWith("DATE_FORMAT_")) return pick("صيغة التاريخ صحيحة.", `قيمة ${name} ليست تاريخًا صالحًا.`);
+  if (rule.startsWith("REGEX_")) return pick(`صيغة الحقل ${name} صحيحة.`, `صيغة الحقل ${name} غير مطابقة.`);
+  if (rule.startsWith("CONFIDENCE_THRESHOLD_")) return pick(`ثقة الحقل ${name} كافية.`, `ثقة الحقل ${name} أقل من الحد المطلوب.`);
+  if (rule.startsWith("NOT_EXPIRED_")) {
+    const date = (message.match(/\d{4}-\d{2}-\d{2}/) || [])[0];
+    if (passed) return `تاريخ الانتهاء ${date || ""} سارٍ.`;
+    return date ? `انتهت صلاحية المستند في ${date}.` : "تاريخ الانتهاء غير موجود أو غير صالح.";
+  }
+  const fixed: Record<string, [string, string]> = {
+    EMIRATES_ID_FORMAT_AND_CHECKSUM: ["رقم التحقق في الهوية صحيح.", "رقم الهوية غير موجود أو غير صحيح."],
+    VALID_TRN_FORMAT: ["رقم التسجيل الضريبي صحيح.", "رقم التسجيل الضريبي غير موجود أو غير صحيح (15 رقمًا تبدأ بـ100)."],
+    DATE_OF_BIRTH_PLAUSIBILITY: ["تاريخ الميلاد معقول.", "تاريخ الميلاد لا يمكن أن يكون في المستقبل."],
+    NAMES_AGREE: ["الاسمان بالعربية والإنجليزية متوافقان.", "قد يختلف الاسمان بالعربية والإنجليزية. يرجى مقارنتهما بالبطاقة."],
+    ID_BIRTH_YEAR_AGREE: ["رقم الهوية يوافق تاريخ الميلاد.", "السنة في رقم الهوية تختلف عن تاريخ الميلاد."],
+    VAT_AMOUNT_AGREES: ["مبلغ الضريبة يوافق الإجمالي.", "مبلغ الضريبة لا يوافق الإجمالي بنسبة 5%."],
+    UNSTRUCTURED_DOCUMENT: ["", "لم يُتعرف على نموذج قياسي. اعتمده ليصبح نصه قابلًا للبحث، أو اختر نوعًا وأعد المعالجة."],
+    DOCUMENT_TYPE_CLASSIFICATION: ["", "لم يُتعرف على نوع المستند. اختر نوعًا وأعد المعالجة."],
+    NO_FIELDS_EXTRACTED: ["", "لم تُقرأ أي قيم من هذا المستند."],
+    DOCUMENT_TYPE_MISMATCH: ["", "محتوى المستند لا يوافق النوع المحدد."],
+    OCR_PAGE_LIMIT: ["", "توجد صفحات ممسوحة لم تُقرأ لتجاوزها الحد الأقصى."],
+  };
+  return (fixed[rule] || [])[passed ? 0 : 1] || message;
+}
+
 function getFieldSection(name: string): "identity" | "company" | "dates" | "financials" | "general" {
   if (["id_number", "name_ar", "name_en", "full_name_ar", "full_name_en", "nationality", "nationality_en", "nationality_ar", "sex", "gender"].includes(name)) return "identity";
   if (["date_of_birth", "expiry_date", "issue_date", "invoice_date"].includes(name)) return "dates";
@@ -240,7 +270,7 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
       ruleName: v.rule_name,
       severity: v.severity as "error" | "warning",
       messageEn: v.message,
-      messageAr: v.message,
+      messageAr: validationArabic(v.rule_name || "", v.message || "", false),
       isResolved: false,
     }));
 
@@ -250,6 +280,7 @@ export function mapBackendDocumentToItem(doc: any): DocumentItem {
     passed: Boolean(v.passed),
     severity: (v.severity as "error" | "warning") || "error",
     message: v.message || "",
+    messageAr: validationArabic(v.rule_name || "", v.message || "", Boolean(v.passed)),
   }));
 
   return {
@@ -408,6 +439,8 @@ export interface ApiAdapter {
   auth: {
     startDemo: () => Promise<void>;
     getMe: () => Promise<any>;
+    demoAvailable: () => Promise<boolean>;
+    signIn: (email: string, password: string) => Promise<void>;
     getStreamToken: () => Promise<string>;
     logout: () => void;
     getToken: () => string | null;
@@ -540,6 +573,23 @@ export const api: ApiAdapter = {
   auth: {
     async startDemo() {
       await startDemoSession();
+    },
+    async demoAvailable() {
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/auth/config`);
+        return res.ok ? Boolean((await res.json()).demo_mode) : true;
+      } catch {
+        return true;
+      }
+    },
+    async signIn(email: string, password: string) {
+      const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) throw new Error(await extractApiError(res, "Sign-in failed"));
+      localStorage.setItem(STORAGE_KEY_TOKEN, (await res.json()).access_token);
     },
     async getMe() {
       const res = await authFetch(`${API_BASE}/api/v1/auth/me`);

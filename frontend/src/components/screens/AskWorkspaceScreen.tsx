@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { useApp } from "@/context/AppContext";
+import { tx } from "@/lib/i18n";
 import { api, RAGResponse } from "@/lib/api";
 import { csvCell } from "@/lib/utils";
 import { Sparkles, ShieldCheck, CornerDownLeft, Download, Bookmark, AlertTriangle } from "lucide-react";
@@ -33,6 +34,7 @@ const SUGGESTIONS = [
 
 const MODE_LABELS: Record<string, { en: string; ar: string }> = {
   structured_field: { en: "Answered from extracted fields", ar: "من الحقول المستخرجة" },
+  document_list: { en: "List of approved documents", ar: "قائمة المستندات المعتمدة" },
   clarification: { en: "Several documents match", ar: "عدة مستندات مطابقة" },
   hybrid_rag: { en: "Answered from document text", ar: "من نص المستندات" },
   refusal: { en: "Refused", ar: "مرفوض" },
@@ -222,7 +224,7 @@ export function AskWorkspaceScreen() {
                       )}
                       <button type="button" onClick={() => exportAnswer(m)} className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1">
                         <Download className="w-3 h-3" />
-                        <span>CSV</span>
+                        <span>{tx("CSV")}</span>
                       </button>
                       <button type="button" onClick={() => saveQuestion(idx)} className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 flex items-center gap-1">
                         <Bookmark className="w-3 h-3" />

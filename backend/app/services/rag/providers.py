@@ -145,6 +145,16 @@ class ExtractiveGenerator(GeneratorProvider):
             "ai_offline": True,
         }
 
+    def excerpt(self, chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """The model is running but its answer could not be trusted."""
+        text = sanitize_untrusted_text(chunks[0].get("chunk_text", ""))[:400] if chunks else ""
+        return {
+            "answer": f"No reliable answer could be written. Most relevant excerpt: “{text}”",
+            "answer_ar": f"تعذّرت صياغة إجابة موثوقة. أقرب مقتطف: “{text}”",
+            "generator": "extractive",
+            "ai_offline": False,
+        }
+
     async def generate_async(self, query, chunks, history=None):
         return self.answer(chunks)
 
@@ -185,6 +195,9 @@ class FastEmbedMultilingualProvider(EmbeddingProvider):
             return
 
         try:
+            # ONNX Runtime ships with usage telemetry
+            import onnxruntime
+            onnxruntime.disable_telemetry_events()
             from fastembed import TextEmbedding
             # local_files_only=True guarantees NO external downloads
             self._model = TextEmbedding(
@@ -246,6 +259,17 @@ def is_arabic(text: str) -> bool:
 
 def is_not_found(answer: str) -> bool:
     return "not found in your documents" in answer.lower()
+
+
+def has_content(answer: str) -> bool:
+    """More than a citation mark."""
+    return bool(re.search(r"\w", re.sub(r"\[\d+\]", "", answer or "")))
+
+
+def numbers(*texts: str) -> set:
+    joined = " ".join(normalize_arabic_text(t or "") for t in texts).replace("٬", ",").replace("٫", ".")
+    found = re.findall(r"\d[\d,.]*", joined)
+    return {re.sub(r"\.0+$", "", n.replace(",", "").rstrip(".")) for n in found}
 
 
 class LocalOllamaGenerator(GeneratorProvider):
@@ -344,26 +368,31 @@ class LocalOllamaGenerator(GeneratorProvider):
             return self.fallback.answer(chunks)
         try:
             async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT_SECONDS) as client:
+                arabic = is_arabic(query)
+                other_language = is_arabic(chunks[0].get("chunk_text", "")) != arabic
+                question = query
+                if other_language:
+                    # Small models misread across languages: ask and answer in the language of the document
+                    question = await self._translate(client, model, query, not arabic) or query
                 resp = await client.post(
-                    f"{self.base_url}/api/generate", json=self._body(model, query, chunks, history, False)
+                    f"{self.base_url}/api/generate", json=self._body(model, question, chunks, history, False)
                 )
                 answer = resp.json().get("response", "").strip() if resp.status_code == 200 else ""
-                arabic = is_arabic(query)
-                if answer and is_arabic(answer) != arabic and re.search(r"[^\W\d_]{2}", answer) and not is_not_found(answer):
+                if other_language and has_content(answer) and not is_not_found(answer) and is_arabic(answer) != arabic:
                     translated = await self._translate(client, model, answer, arabic)
-                    # Small models may ignore the instruction; numbers must survive
-                    if translated and is_arabic(translated) == arabic and set(re.findall(r"\d+", answer)) <= set(
-                        re.findall(r"\d+", normalize_arabic_text(translated))
-                    ):
+                    if is_arabic(translated) == arabic and numbers(answer) == numbers(translated):
                         answer = translated
-            if answer:
+            if has_content(answer) and numbers(answer) <= numbers(
+                query, question, *[c.get("chunk_text", "") for c in chunks]
+            ) | {str(i) for i in range(1, len(chunks) + 1)}:
                 return {
                     "answer": answer,
                     "answer_ar": answer,
                     "generator": f"local_ollama/{model}",
                     "ai_offline": False,
                 }
-            logger.warning("Ollama returned no answer (HTTP %s)", resp.status_code)
+            logger.warning("Model answer rejected (HTTP %s): empty, or a number that is not in the excerpts", resp.status_code)
+            return self.fallback.excerpt(chunks)
         except Exception as ex:
             self._resolved_model = None
             logger.warning("Ollama generation failed: %s", type(ex).__name__)

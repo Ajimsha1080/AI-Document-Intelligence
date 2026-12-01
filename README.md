@@ -38,14 +38,13 @@ A local SQLite database is created automatically. PostgreSQL is managed with `al
 without a password. Keep it on `127.0.0.1` (the default) unless that is intended, and do not upload real documents.
 The server refuses to start with `ENVIRONMENT=production` and demo mode on.
 
-The API also supports password login (`POST /api/v1/auth/login`) and API keys for other tenants. The web UI
-only offers the demo session.
+With demo mode off, the web UI shows an email and password form instead. API keys work in both modes.
 
 ## Production
 
 Set `ENVIRONMENT=production`, `DEMO_MODE=false`, `SECRET_KEY`, `PLATFORM_ADMIN_API_KEY`, `REDIS_PASSWORD`,
 `POSTGRES_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `ALLOWED_ORIGINS`. Startup fails on weak or example values,
-or if Tesseract lacks Arabic or English. A password sign-in screen must be added to the web UI first.
+or if Tesseract lacks Arabic or English.
 
 ## How it works
 
@@ -55,12 +54,13 @@ or if Tesseract lacks Arabic or English. A password sign-in screen must be added
 3. **Extract**: a value is the text next to its label on the same line and page, bounded by the next label.
 4. **Validate**: required fields, formats, Emirates ID check digit, TRN, expiry, confidence, type mismatch.
    Built-in checks of the three standard types always run.
-5. **Approve**: automatically only if every check passes; otherwise by a reviewer.
+5. **Approve**: automatically only if every check passes, including that Arabic and English names, ID and birth
+   year, and VAT and total agree; otherwise by a reviewer.
 6. **Ask**: field questions are answered from the document of the person or company named, with a request to
    clarify when several match. Other questions use hybrid search over approved documents and the local model.
 
 Viewers and API clients always see masked data and cannot open originals. Questions are audited. The audit log is
-append-only, enforced in the ORM and by database triggers.
+append-only, enforced in the ORM and by database triggers. On PostgreSQL, row-level security also separates tenants.
 
 ## Tests
 
@@ -78,10 +78,11 @@ documents: measure on your own samples before relying on it.
 ## Known limits
 
 - Handwriting, stamps, seals, strong glare and perspective distortion are not handled.
-- Names written only in one script are not matched to the other script (asking in Arabic about a supplier that
-  appears only in English).
+- Names are matched between Arabic and English by their consonants; very short names (Ali, Zayed) are not.
 - Without the search model, search is keyword-based. Without Ollama, the best excerpt is shown and marked
   "AI model offline".
 - Scanned pages beyond `MAX_OCR_PAGES` (30) are not read; the document is flagged for review.
 - Documents indexed by earlier versions keep their old fields until reprocessed.
-- Parts of the interface are still English-only when Arabic is selected.
+- Technical codes and document data stay in their original language when Arabic is selected.
+- Contracts and letters have no fields to check, so a person always approves them before they are searchable.
+- Answers across languages are translated by a small local model and may stay in the language of the document.
