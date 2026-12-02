@@ -67,6 +67,12 @@ async def query_documents(
     return result
 
 
+@router.get("/info")
+async def rag_info(actor: AuthenticatedActor = Depends(require_permission(Permission.DOCUMENT_VIEW))):
+    """Where answers are written: tells the Ask screen whether questions leave this server."""
+    return {"external_host": getattr(rag_service.generator, "external_host", None)}
+
+
 def _sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 

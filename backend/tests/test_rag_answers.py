@@ -141,3 +141,48 @@ async def test_spreadsheet_shows_real_sheet_name_and_repeats_header_on_each_page
     assert len(pages) > 1
     for page in pages:
         assert page.startswith("=== Sheet: Prices 2026 ===") and "Code | Price" in page
+
+
+async def test_sources_are_only_the_cited_ones_renumbered_in_order():
+    from app.services.rag.rag_service import cited_only, renumber
+
+    citations = [{"chunk_id": str(i)} for i in range(1, 7)]
+    mapping = cited_only("Fee AED 18,250 [4]; notice 60 days [2][4].", citations)
+    assert [citations[old - 1]["chunk_id"] for old in mapping] == ["2", "4"]
+    assert renumber("Fee AED 18,250 [4]; notice 60 days [2][4].", mapping) == "Fee AED 18,250 [2]; notice 60 days [1][2]."
+    assert cited_only("no citation at all", citations) == {}  # extractive answers keep every source
+    assert cited_only("out of range [9]", citations) == {}
+
+
+async def test_same_file_twice_is_refused_unless_the_first_was_rejected(api):
+    first = await api.upload(api.admin, "policy.txt", b"Hotel limit AED 750 per night.")
+    assert first.status_code == 201, first.text
+    again = await api.upload(api.admin, "copy of policy.txt", b"Hotel limit AED 750 per night.")
+    assert again.status_code == 409
+    assert again.json()["detail"]["existing_document_id"] == first.json()["id"]
+    assert (await api.upload(api.admin, "other.txt", b"Hotel limit AED 900 per night.")).status_code == 201
+
+    from app.models.document import Document
+
+    async with api.Session() as db:
+        (await db.get(Document, first.json()["id"])).status = "rejected"
+        await db.commit()
+    assert (await api.upload(api.admin, "policy.txt", b"Hotel limit AED 750 per night.")).status_code == 201
+
+
+async def test_duplicates_are_checked_per_workspace(api):
+    other = await api.tenant("otherco")
+    assert (await api.upload(api.admin, "a.txt", b"shared content")).status_code == 201
+    assert (await api.upload(other, "a.txt", b"shared content")).status_code == 201
+
+
+async def test_ask_screen_is_told_when_answers_leave_the_server(api, monkeypatch):
+    from app.services.rag.rag_service import rag_service
+
+    r = await api.client.get("/api/v1/rag/info", headers=api.admin)
+    assert r.status_code == 200 and r.json() == {"external_host": None}
+
+    monkeypatch.setattr(rag_service, "generator", api_generator(monkeypatch, "api.example-llm.com"))
+    assert (await api.client.get("/api/v1/rag/info", headers=api.admin)).json() == {"external_host": "api.example-llm.com"}
+    monkeypatch.setattr(settings, "LLM_ALLOWED_HOSTS", "")  # not allowlisted: nothing is sent
+    assert (await api.client.get("/api/v1/rag/info", headers=api.admin)).json() == {"external_host": None}

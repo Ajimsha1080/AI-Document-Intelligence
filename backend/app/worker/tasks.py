@@ -29,8 +29,8 @@ from app.services.storage_service import storage_service
 logger = logging.getLogger("worker_task")
 
 # About what the embedding model reads (128 sub-word tokens); neighbours overlap by CHUNK_OVERLAP words
-CHUNK_WORDS = 100
-CHUNK_OVERLAP = 25
+CHUNK_WORDS = 70  # about 115 tokens: the embedding model reads at most 128
+CHUNK_OVERLAP = 20
 TYPE_MISMATCH_CONFIDENCE = 0.85
 
 

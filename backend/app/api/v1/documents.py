@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import os
@@ -139,6 +140,31 @@ async def _enqueue(doc: Document, db: AsyncSession) -> None:
     )
 
 
+async def _find_duplicate(db: AsyncSession, tenant_id: str, content: bytes, digest: str) -> Optional[Document]:
+    """
+    A document in this workspace with exactly the same bytes, unless it was rejected (re-submitting after a
+    rejection is allowed). Uploads from before fingerprints existed are fingerprinted here when their size matches.
+    """
+    rows = (await db.execute(
+        select(Document).where(
+            Document.tenant_id == tenant_id,
+            Document.status != "rejected",
+            (Document.content_sha256 == digest)
+            | (Document.content_sha256.is_(None) & (Document.file_size == len(content))),
+        )
+    )).scalars().all()
+    for doc in rows:
+        if doc.content_sha256 is None:
+            try:
+                stored = await run_in_threadpool(storage_service.get_document_bytes, doc.storage_path)
+            except Exception:
+                continue
+            doc.content_sha256 = hashlib.sha256(stored).hexdigest()
+        if doc.content_sha256 == digest:
+            return doc
+    return None
+
+
 @router.post("/upload", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     request: Request,
@@ -173,6 +199,20 @@ async def upload_document(
     validate_file_size(len(content))
     verified_mime = await run_in_threadpool(validate_magic_bytes, content, file.filename)
 
+    digest = hashlib.sha256(content).hexdigest()
+    existing = await _find_duplicate(db, actor.tenant_id, content, digest)
+    if existing is not None:
+        await db.commit()  # keep fingerprints worked out for older uploads
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": f'This file is already in the workspace as "{existing.file_name}".',
+                "message_ar": f'هذا الملف موجود بالفعل باسم "{existing.file_name}".',
+                "existing_document_id": existing.id,
+                "existing_status": existing.status,
+            },
+        )
+
     # 2. Resolve document type if specified ("auto" triggers classification)
     doc_type_id = None
     normalized_type_code = (document_type_code or "").strip()
@@ -204,6 +244,7 @@ async def upload_document(
         document_type_id=doc_type_id,
         file_name=cleaned_basename,
         file_size=len(content),
+        content_sha256=digest,
         mime_type=verified_mime,
         storage_path=storage_path,
         status="queued",

@@ -11,6 +11,8 @@ class Document(Base, TenantAwareMixin, TimestampMixin):
     document_type_id = Column(String(36), ForeignKey("document_types.id", ondelete="SET NULL"), nullable=True, index=True)
     file_name = Column(String(255), nullable=False)
     file_size = Column(Integer, nullable=False)
+    # SHA-256 of the uploaded bytes, to refuse a second copy of the same file (empty for older uploads)
+    content_sha256 = Column(String(64), nullable=True, index=True)
     mime_type = Column(String(100), nullable=False)
     storage_path = Column(String(500), nullable=False)
     status = Column(String(50), default="uploaded", nullable=False, index=True)

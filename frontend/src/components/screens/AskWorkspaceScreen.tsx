@@ -51,6 +51,12 @@ export function AskWorkspaceScreen() {
   const inputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
+  // Outside AI service that receives questions and excerpts, if one is configured
+  const [externalHost, setExternalHost] = useState<string | null>(null);
+  useEffect(() => {
+    api.rag.info().then((info) => setExternalHost(info.external_host || null)).catch(() => setExternalHost(null));
+  }, []);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [messages, isAsking]);
@@ -268,6 +274,16 @@ export function AskWorkspaceScreen() {
               <CornerDownLeft className="w-3 h-3" />
             </button>
           </form>
+          {externalHost && (
+            <p className="mt-2 text-[11px] leading-snug text-amber-700 dark:text-amber-400 flex items-start gap-1.5">
+              <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
+              <span>
+                {ar
+                  ? <>تُكتب الإجابات بواسطة خدمة ذكاء اصطناعي خارجية (<bdi>{externalHost}</bdi>). يُرسَل سؤالك والمقتطفات المطابقة من مستنداتك إليها.</>
+                  : <>Answers are written by an outside AI service (<bdi>{externalHost}</bdi>). Your question and matching excerpts from your documents are sent there.</>}
+              </span>
+            </p>
+          )}
         </div>
       </main>
 

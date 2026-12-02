@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from sqlalchemy import select
@@ -171,13 +172,20 @@ class SovereignRAGService:
         generated = await self.generator.generate_async(prepared["query"], prepared["chunks"], prepared["history"])
         masker: PiiMasker = prepared["masker"]
         not_found = generated["answer"].strip().rstrip(".").lower() == NOT_FOUND_EN.rstrip(".").lower()
+        # Show only the sources the answer cites, numbered 1..n in the order the interface lists them
+        citations = prepared["citations"]
+        mapping = cited_only(generated["answer"], citations)
+        if mapping:
+            citations = [citations[old - 1] for old in mapping]
+            generated["answer"] = renumber(generated["answer"], mapping)
+            generated["answer_ar"] = renumber(generated["answer_ar"], mapping)
         result = self._result(
             query,
             NOT_FOUND_EN if not_found else masker(generated["answer"]),
             NOT_FOUND_AR if not_found else masker(generated["answer_ar"]),
             "hybrid_rag",
             confidence=0.0 if not_found else prepared["confidence"],
-            citations=[] if not_found else prepared["citations"],
+            citations=[] if not_found else citations,
         )
         result["generator"] = generated["generator"]
         result["ai_offline"] = generated["ai_offline"]
@@ -211,6 +219,22 @@ class SovereignRAGService:
             "generator": None,
             "ai_offline": False,
         }
+
+
+CITE = re.compile(r"\[(\d+)\]")
+
+
+def cited_only(answer: str, citations: List[Dict[str, Any]]) -> Dict[int, int]:
+    """
+    Which sources the answer cites as [n] (n counts from 1 in the order the excerpts were given),
+    as old number -> new number. Empty when the answer cites nothing valid (the extractive fallback).
+    """
+    used = sorted({int(n) for n in CITE.findall(answer or "") if 1 <= int(n) <= len(citations)})
+    return {old: new for new, old in enumerate(used, start=1)}
+
+
+def renumber(text: str, mapping: Dict[int, int]) -> str:
+    return CITE.sub(lambda m: f"[{mapping.get(int(m.group(1)), m.group(1))}]", text or "")
 
 
 rag_service = SovereignRAGService()

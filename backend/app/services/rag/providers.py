@@ -2,6 +2,7 @@ import abc
 import hashlib
 import json
 import logging
+from urllib.parse import urlparse
 import math
 import os
 import re
@@ -445,7 +446,7 @@ class OpenAICompatibleGenerator(GeneratorProvider):
     """
     kind = "api"
     # A strong model judges relevance itself and still answers "Not found", so it gets more, looser excerpts
-    max_excerpts = 5
+    max_excerpts = 6
 
     def __init__(self, threshold: float = 0.10):
         self.base_url = settings.LLM_BASE_URL.rstrip("/")
@@ -458,6 +459,14 @@ class OpenAICompatibleGenerator(GeneratorProvider):
     def blocked(self) -> bool:
         allowed = [h for h in settings.LLM_ALLOWED_HOSTS.split(",") if h.strip()]
         return not self.base_url or not is_local_or_allowlisted_host(self.base_url, allowlist_extra=allowed)
+
+    @property
+    def external_host(self) -> Optional[str]:
+        """The outside host that receives questions and excerpts, or None when nothing leaves this machine."""
+        if self.blocked:
+            return None
+        host = urlparse(self.base_url).hostname or ""
+        return None if host in ("localhost", "127.0.0.1", "::1") else host
 
     async def resolve_model(self) -> Optional[str]:
         return None if self.blocked or not self.model else self.model

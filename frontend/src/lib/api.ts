@@ -376,6 +376,10 @@ async function extractApiError(res: Response, fallback: string): Promise<string>
       return err.detail.map((d: any) => d.msg || JSON.stringify(d)).join(", ");
     }
     if (typeof err.detail === "string") return err.detail;
+    if (err.detail?.message) {
+      const arabic = typeof document !== "undefined" && document.documentElement.lang === "ar";
+      return (arabic && err.detail.message_ar) || err.detail.message;
+    }
     if (err.detail) return JSON.stringify(err.detail);
   } catch {}
   return fallback;
@@ -535,6 +539,7 @@ export interface ApiAdapter {
     runRetentionSweep: () => Promise<any>;
   };
   rag: {
+    info: () => Promise<{ external_host: string | null }>;
     query: (query: string, options?: { documentId?: string; history?: string[] }) => Promise<RAGResponse>;
   };
 }
@@ -1072,6 +1077,12 @@ export const api: ApiAdapter = {
   },
 
   rag: {
+    async info(): Promise<{ external_host: string | null }> {
+      const res = await authFetch(`${API_BASE}/api/v1/rag/info`);
+      await requireOk(res, "Could not read the answer settings");
+      return await res.json();
+    },
+
     async query(query, options = {}): Promise<RAGResponse> {
       const res = await authFetch(`${API_BASE}/api/v1/rag/query`, {
         method: "POST",
