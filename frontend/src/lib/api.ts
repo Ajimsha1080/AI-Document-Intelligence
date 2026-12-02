@@ -429,10 +429,58 @@ export function mapBackendAuditToEntry(log: any): AuditLogEntry {
     documentId: log.details?.document_id || log.entity_id,
     documentRef: log.entity_id ? `DOC-${log.entity_id.substring(0, 8).toUpperCase()}` : undefined,
     ipAddress: log.ip_address || undefined,
-    detailsEn: log.details?.reason || `${log.action} on ${log.entity_type} ${log.entity_id || ""}`,
-    detailsAr: `${log.action} على ${log.entity_type}`,
+    detailsEn: log.details?.reason || describeAudit(log.action, "en"),
+    detailsAr: describeAudit(log.action, "ar"),
     diff,
   };
+}
+
+// What each audit action means, in plain words. The screen adds which document it concerned.
+const AUDIT_DESCRIPTIONS: Record<string, [string, string]> = {
+  AUTH_DEMO_LOGIN: ["Opened the demo workspace", "فتح مساحة العرض التجريبي"],
+  AUTH_LOGIN_SUCCESS: ["Signed in", "سجّل الدخول"],
+  AUTH_LOGIN_FAILED: ["Failed sign-in attempt", "محاولة دخول فاشلة"],
+  AUTH_LOGIN_LOCKED_OUT: ["Account locked after failed sign-ins", "قُفل الحساب بعد محاولات دخول فاشلة"],
+  API_KEY_CREATED: ["Created an API key", "أنشأ مفتاح واجهة برمجية"],
+  API_KEY_REVOKED: ["Revoked an API key", "ألغى مفتاح واجهة برمجية"],
+  DOCUMENT_UPLOAD: ["Uploaded a document", "رفع مستندًا"],
+  DOCUMENT_VIEW: ["Viewed a document", "عرض مستندًا"],
+  DOCUMENT_DOWNLOAD: ["Downloaded the original file", "نزّل الملف الأصلي"],
+  DOCUMENT_EXPORT: ["Exported extracted data", "صدّر البيانات المستخرجة"],
+  DOCUMENT_EXPORTED: ["Exported extracted data", "صدّر البيانات المستخرجة"],
+  DOCUMENT_APPROVE: ["Approved a document", "اعتمد مستندًا"],
+  DOCUMENT_APPROVED: ["Approved a document", "اعتمد مستندًا"],
+  DOCUMENT_APPROVE_FORCED: ["Approved a document despite failed checks", "اعتمد مستندًا رغم فشل التحقق"],
+  DOCUMENT_REJECT: ["Rejected a document", "رفض مستندًا"],
+  DOCUMENT_REJECTED: ["Rejected a document", "رفض مستندًا"],
+  DOCUMENT_DELETE: ["Deleted a document", "حذف مستندًا"],
+  DOCUMENT_REPROCESS: ["Reprocessed a document", "أعاد معالجة مستند"],
+  DOCUMENT_PROCESSED: ["Finished reading a document", "انتهت قراءة مستند"],
+  DOCUMENT_PROCESS_FAILED: ["Could not read a document", "تعذرت قراءة مستند"],
+  DOCUMENT_PROCESS_RETRY: ["Retried reading a document", "أعاد محاولة قراءة مستند"],
+  DOCUMENT_PROCESS_TIMEOUT: ["Reading a document timed out", "انتهت مهلة قراءة مستند"],
+  FIELD_CORRECT: ["Corrected a field", "صحّح حقلًا"],
+  FIELD_CORRECTED: ["Corrected a field", "صحّح حقلًا"],
+  PII_UNMASKED: ["Revealed masked personal data", "كشف بيانات شخصية مخفية"],
+  RAG_QUERY: ["Asked a question about documents", "طرح سؤالًا عن المستندات"],
+  RETENTION_EXPIRY_PURGE: ["Deleted documents past the retention period", "حذف مستندات تجاوزت مدة الاحتفاظ"],
+  DOCUMENT_TYPE_CREATED: ["Created a document type", "أنشأ نوع مستند"],
+  DOCUMENT_TYPE_UPDATED: ["Changed a document type", "عدّل نوع مستند"],
+  DOCUMENT_TYPE_DELETED: ["Deleted a document type", "حذف نوع مستند"],
+  SCHEMAS_DEFAULT_SEEDED: ["Added the standard document types", "أضاف أنواع المستندات القياسية"],
+  TENANT_ONBOARDED: ["Workspace created", "أُنشئت مساحة العمل"],
+  TENANT_SETTINGS_UPDATED: ["Changed workspace settings", "عدّل إعدادات مساحة العمل"],
+  USER_CREATED: ["Added a team member", "أضاف عضوًا إلى الفريق"],
+  USER_UPDATED: ["Changed a team member", "عدّل بيانات عضو في الفريق"],
+  USER_DELETED: ["Deactivated a team member", "أوقف عضوًا في الفريق"],
+  WEBHOOK_TEST: ["Sent a test webhook", "أرسل إشعارًا تجريبيًا"],
+};
+
+function describeAudit(action: string, language: "en" | "ar"): string {
+  const known = AUDIT_DESCRIPTIONS[action];
+  if (known) return known[language === "ar" ? 1 : 0];
+  const words = (action || "").toLowerCase().replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export interface ApiAdapter {
@@ -572,6 +620,13 @@ function openEventStream(path: string, onEvent: (evt: PipelineStageEvent) => voi
 export const api: ApiAdapter = {
   auth: {
     async startDemo() {
+      // Reuse this browser's demo session while it is valid: each new one is a sign-in in the audit log
+      const token = storedToken();
+      if (token && !isExpired(token)) {
+        const res = await fetch(`${API_BASE}/api/v1/auth/me`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null);
+        if (res?.ok) return;
+        localStorage.removeItem(STORAGE_KEY_TOKEN);
+      }
       await startDemoSession();
     },
     async demoAvailable() {

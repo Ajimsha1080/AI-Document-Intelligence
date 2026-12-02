@@ -197,6 +197,17 @@ class LocalOCRAdapter(BaseModelProvider):
             return processed, meta
         tokens, _, _ = self._get_document_tokens_and_pages(processed)
         good = self._confident_words(tokens)
+        if meta["denoised"]:
+            # The noise test also fires on small crisp text, which the filter erases: keep the better read
+            state = (self._ocr_images, self.mean_confidence, self.skipped_ocr_pages)
+            plain, plain_meta = ImagePreprocessor.preprocess_image(content, detect_orientation=False, denoise=False)
+            plain_tokens, _, _ = self._get_document_tokens_and_pages(plain)
+            if self._confident_words(plain_tokens) > good:
+                processed, meta, tokens = plain, plain_meta, plain_tokens
+                good = self._confident_words(plain_tokens)
+            else:
+                # Later passes re-read the pages of the version that is kept
+                self._ocr_images, self.mean_confidence, self.skipped_ocr_pages = state
         if good >= 10 and good >= 0.4 * sum(1 for t in tokens if len(t["text"]) >= 3):
             return processed, meta
         turned, turned_meta = ImagePreprocessor.preprocess_image(content, detect_orientation=True)
@@ -529,14 +540,22 @@ class LocalOCRAdapter(BaseModelProvider):
         return fields
 
     def _recheck_arabic_name(self, specs, fields):
-        """If the two names on an identity card do not agree, reads the Arabic one again on its own."""
+        """If the Arabic name is missing or does not agree with the Latin one, reads it again on its own."""
         by_key = {f.field_name: f for f in fields}
         latin, arabic = by_key.get("full_name_en"), by_key.get("full_name_ar")
-        if not self._ocr_images or not latin or not arabic or not latin.value or names_agree(latin.value, arabic.value):
+        if not self._ocr_images or not latin or not arabic or not latin.value:
+            return fields
+        if arabic.value and names_agree(latin.value, arabic.value):
             return fields
         from app.pipeline.preprocessor import ImagePreprocessor
-        for transform in (lambda image: image, ImagePreprocessor.smooth):
-            alt = self._reread("emirates_id", specs, transform, "ara").get("full_name_ar")
+        attempts = (
+            (lambda image: image, "ara"),
+            (ImagePreprocessor.smooth, "ara"),
+            # Both scripts again, so the Latin name can locate the Arabic one when its label is unreadable
+            (ImagePreprocessor.flatten_lighting, "ara+eng"),
+        )
+        for transform, lang in attempts:
+            alt = self._reread("emirates_id", specs, transform, lang).get("full_name_ar")
             if alt and names_agree(latin.value, alt.value):
                 return [alt if f.field_name == "full_name_ar" else f for f in fields]
         return fields

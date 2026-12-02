@@ -1,7 +1,7 @@
 {
   "synthetic_documents": [
     {
-      "file_name": "synthetic_emirates_id_front.svg",
+      "file_name": "synthetic_emirates_id_front.png",
       "document_type": "emirates_id",
       "vertical": "Banking KYC / Identity Verification",
       "fields": {
@@ -16,7 +16,7 @@
       "pii_compliance_note": "100% synthetically generated fixture complying with UAE PDPL rules."
     },
     {
-      "file_name": "synthetic_trade_license.svg",
+      "file_name": "synthetic_trade_license.png",
       "document_type": "uae_trade_license",
       "vertical": "Trade, Logistics & Corporate Onboarding",
       "fields": {

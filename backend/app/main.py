@@ -12,6 +12,7 @@ from app.core.rbac import Permission
 from app.core.config import settings
 from app.services.model_engine.factory import get_model_provider
 import logging
+import re
 import sys
 
 # Configure Sovereign Audit & Compliance Logger
@@ -30,6 +31,19 @@ class RegionLogFilter(logging.Filter):
 
 for handler in logging.root.handlers:
     handler.addFilter(RegionLogFilter())
+
+
+class TokenRedactFilter(logging.Filter):
+    """Keeps credentials passed in a URL (the live-updates stream token) out of the access log."""
+    PATTERN = re.compile(r"((?:token|api_key|access_token)=)[^&\s]+", re.IGNORECASE)
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(self.PATTERN.sub(r"\1[redacted]", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(TokenRedactFilter())
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

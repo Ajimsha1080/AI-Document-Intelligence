@@ -39,7 +39,7 @@ export function Header() {
         <button
           type="button"
           onClick={() => setCurrentScreen("command")}
-          className="text-sm sm:text-base font-bold text-zinc-900 dark:text-zinc-50 hover:opacity-85 transition truncate max-w-[150px] sm:max-w-none"
+          className="hidden sm:block text-base font-bold text-zinc-900 dark:text-zinc-50 hover:opacity-85 transition truncate min-w-0"
         >
           {language === "ar" ? activeTenant.nameAr : activeTenant.nameEn}
         </button>

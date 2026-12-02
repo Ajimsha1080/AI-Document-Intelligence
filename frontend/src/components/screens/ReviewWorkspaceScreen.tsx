@@ -351,7 +351,7 @@ export function ReviewWorkspaceScreen() {
             <span>{tx("Inbox")}</span>
           </button>
           <span className="text-zinc-300 dark:text-zinc-700">/</span>
-          <span className="font-bold text-sm text-zinc-900 dark:text-zinc-100 truncate max-w-xs">
+          <span dir="auto" className="font-bold text-sm text-zinc-900 dark:text-zinc-100 truncate max-w-xs">
             {currentDoc.fileName}
           </span>
           <span className="text-xs text-zinc-400 font-medium">{currentDoc.referenceNumber}</span>

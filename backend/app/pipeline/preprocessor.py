@@ -19,12 +19,13 @@ class ImagePreprocessor:
     """
 
     @classmethod
-    def preprocess_image(cls, content: bytes, detect_orientation: bool = True) -> Tuple[bytes, Dict[str, Any]]:
+    def preprocess_image(cls, content: bytes, detect_orientation: bool = True, denoise: bool = True) -> Tuple[bytes, Dict[str, Any]]:
         """Returns (processed_png_bytes, metadata). Non-images are returned unchanged."""
         meta: Dict[str, Any] = {
             "rotated_degrees": 0,
             "deskew_angle": 0.0,
             "denoised": False,
+            "noisy": False,
             "upscaled": False,
             "original_width": 0,
             "original_height": 0,
@@ -66,8 +67,11 @@ class ImagePreprocessor:
         w, h = img.size
         meta["resolution_adequate"] = max(w, h) >= 600
 
-        # 3. Remove speckles at native resolution, only when present: smoothing clean text hurts OCR
-        if cls._is_noisy(img):
+        # 3. Remove speckles at native resolution, only when present: smoothing clean text hurts OCR.
+        # The test cannot tell speckles from the edges of small, crisp text, so callers that can
+        # run OCR also try denoise=False and keep whichever reads better.
+        meta["noisy"] = cls._is_noisy(img)
+        if meta["noisy"] and denoise:
             img = img.filter(ImageFilter.MedianFilter(3))
             meta["denoised"] = True
 

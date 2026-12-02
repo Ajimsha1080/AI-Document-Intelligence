@@ -108,12 +108,13 @@ class Settings(BaseSettings):
     # Default Seed Tenant & Admin for Local & Staging Environment
     DEFAULT_TENANT_ID: str = "00000000-0000-0000-0000-000000000001"
     DEFAULT_TENANT_NAME: str = "Demo Bank (Sample)"
-    DEFAULT_ADMIN_EMAIL: str = "admin@alhilal-demo.ae"
+    DEFAULT_ADMIN_EMAIL: str = "admin@demo-bank.example"
     # None = a random password nobody knows; use demo mode to sign in
     DEFAULT_ADMIN_PASSWORD: Optional[str] = None
     
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # backend/.env wherever the server is started from; a .env in the working folder overrides it
+        env_file=(os.path.join(_project_root, "backend", ".env"), ".env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="allow"

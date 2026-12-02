@@ -5,6 +5,7 @@ import { useApp } from "@/context/AppContext";
 import { tx } from "@/lib/i18n";
 import { DocumentItem, DocumentStatus } from "@/types";
 import { api } from "@/lib/api";
+import { formatDateTime } from "@/lib/utils";
 import { ArrowUpRight, CheckCircle2, AlertCircle, FileText, ChevronRight, Trash2, X } from "lucide-react";
 
 export function CommandCenterScreen() {
@@ -229,10 +230,10 @@ export function CommandCenterScreen() {
             <div className="overflow-x-auto">
               <div className="w-full min-w-0">
                 <div className="grid grid-cols-12 gap-3 px-4 sm:px-5 py-3.5 text-xs sm:text-sm font-semibold text-zinc-500 bg-zinc-50/80 dark:bg-zinc-950/60 border-b border-zinc-200 dark:border-zinc-800 uppercase tracking-wider">
-                  <span className="col-span-5 md:col-span-4">{tx("Document")}</span>
-                  <span className="col-span-4 md:col-span-3">{tx("Status")}</span>
+                  <span className="col-span-5 sm:col-span-4">{tx("Document")}</span>
+                  <span className="col-span-3">{tx("Status")}</span>
                   <span className="hidden sm:flex col-span-2">{tx("Confidence")}</span>
-                  <span className="col-span-3 sm:col-span-3 text-end">{tx("Action")}</span>
+                  <span className="col-span-4 sm:col-span-3 text-end">{tx("Action")}</span>
                 </div>
 
                 <div className="divide-y divide-zinc-100 dark:divide-zinc-800/60">
@@ -267,8 +268,8 @@ export function CommandCenterScreen() {
                           }`}
                         >
                           {/* Document Name & Type */}
-                          <div className="col-span-5 md:col-span-4 flex flex-col min-w-0 gap-0.5">
-                            <span className="font-semibold text-zinc-900 dark:text-zinc-100 text-sm sm:text-base truncate">
+                          <div className="col-span-5 sm:col-span-4 flex flex-col min-w-0 gap-0.5">
+                            <span dir="auto" className="font-semibold text-zinc-900 dark:text-zinc-100 text-sm sm:text-base truncate rtl:text-right">
                               {doc.fileName}
                             </span>
                             <span className="text-xs text-zinc-400 font-medium truncate">
@@ -277,14 +278,22 @@ export function CommandCenterScreen() {
                           </div>
 
                           {/* Status */}
-                          <div className="col-span-4 md:col-span-3 flex items-center gap-2">
+                          <div className="col-span-3 flex items-center gap-2 min-w-0">
                             <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusInfo.dot}`} />
                             <span className="font-medium text-xs sm:text-sm text-zinc-800 dark:text-zinc-200 truncate">
                               {statusInfo.text}
                             </span>
                           </div>
 
-                          {/* Confidence Bar & Pct */}
+                          {/* Confidence: meaningless for a document that matched no form, so none is shown */}
+                          {doc.documentType === "unknown" ? (
+                            <div
+                              className="hidden sm:flex col-span-2 items-center text-xs font-medium text-zinc-400"
+                              title={tx("Not a standard form: no fields to score")}
+                            >
+                              {tx("Unstructured")}
+                            </div>
+                          ) : (
                           <div className="hidden sm:flex col-span-2 items-center gap-2">
                             <div className="flex-1 bg-zinc-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden">
                               <div
@@ -300,9 +309,10 @@ export function CommandCenterScreen() {
                             </div>
                             <span className="font-bold text-zinc-600 dark:text-zinc-400 text-xs">{confPct}%</span>
                           </div>
+                          )}
 
                           {/* Quick Action Button */}
-                          <div className="col-span-3 sm:col-span-3 flex items-center justify-end gap-1.5 shrink-0">
+                          <div className="col-span-4 sm:col-span-3 flex items-center justify-end gap-1.5 shrink-0">
                             <button
                               type="button"
                               onClick={() => handleOpenReview(doc.id)}
@@ -337,7 +347,7 @@ export function CommandCenterScreen() {
           <aside className="w-full lg:w-72 xl:w-80 shrink-0 border border-zinc-200 dark:border-zinc-800 rounded-xl bg-white dark:bg-zinc-900 p-5 flex flex-col gap-4 shadow-xs sticky top-20">
             <div className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-zinc-400">{selectedDoc.referenceNumber}</span>
-              <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100 truncate">
+              <h3 dir="auto" className="font-bold text-base text-zinc-900 dark:text-zinc-100 truncate rtl:text-right">
                 {selectedDoc.fileName}
               </h3>
               <div className="flex items-center gap-2 mt-1">
@@ -390,7 +400,7 @@ export function CommandCenterScreen() {
                     return docLogs.map((l) => (
                       <div key={l.id} className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
-                          {l.timestamp ? new Date(l.timestamp).toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "--:--"}
+                          {formatDateTime(l.timestamp)}
                         </span>
                         <span className="truncate">{tx(l.action.replace(/_/g, " "))}</span>
                       </div>
@@ -400,17 +410,13 @@ export function CommandCenterScreen() {
                     <>
                       <div className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
-                          {selectedDoc.uploadedAt
-                            ? new Date(selectedDoc.uploadedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                            : "--:--"}
+                          {formatDateTime(selectedDoc.uploadedAt, "time")}
                         </span>
                         <span>{tx("Uploaded")}</span>
                       </div>
                       <div className="flex gap-2">
                         <span className="text-zinc-400 shrink-0">
-                          {selectedDoc.processedAt
-                            ? new Date(selectedDoc.processedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                            : "--:--"}
+                          {formatDateTime(selectedDoc.processedAt, "time")}
                         </span>
                         <span>{tx("Status:")} {tx(selectedDoc.status.replace(/_/g, " "))}</span>
                       </div>

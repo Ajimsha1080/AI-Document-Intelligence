@@ -31,6 +31,11 @@ npm run build && npm start               # http://localhost:3000
 ```
 
 On Windows, `.\start_local.ps1` starts both on this PC only (`-Upgrade` first backs up and updates the database).
+On first run it writes a random `SECRET_KEY` to `backend/.env` (not committed), so sign-ins survive restarts.
+Without one, the backend makes a new key at every start and everyone is signed out.
+
+`sample_documents/` holds a synthetic Emirates ID and trade license as PNG files to upload
+(the SVG files are their sources; SVG uploads are refused for security).
 
 A local SQLite database is created automatically. PostgreSQL is managed with `alembic upgrade head`.
 

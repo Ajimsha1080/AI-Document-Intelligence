@@ -338,7 +338,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                           <FileSpreadsheet className="w-3.5 h-3.5 stroke-[2]" />
                         </div>
                         <div className="flex flex-col min-w-0">
-                          <span className="font-semibold truncate">{d.fileName}</span>
+                          <span dir="auto" className="font-semibold truncate">{d.fileName}</span>
                           <span className="text-[11px] text-zinc-400 dark:text-zinc-500 font-medium truncate">
                             {d.referenceNumber} · {(language === "ar" ? d.documentTypeNameAr : d.documentTypeNameEn) || d.documentType}
                           </span>
@@ -357,9 +357,11 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                         >
                           {d.status.replace("_", " ")}
                         </span>
-                        <span className="font-mono text-[11px] font-bold text-zinc-500 dark:text-zinc-400 bg-white dark:bg-zinc-900 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800">
-                          {confPct}%
-                        </span>
+                        {d.documentType !== "unknown" && (
+                          <span className="font-mono text-[11px] font-bold text-zinc-500 dark:text-zinc-400 bg-white dark:bg-zinc-900 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800">
+                            {confPct}%
+                          </span>
+                        )}
                         {isSelected && (
                           <CornerDownLeft className="w-3.5 h-3.5 text-zinc-500 opacity-80" />
                         )}

@@ -256,7 +256,7 @@ export function AskWorkspaceScreen() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               aria-label={ar ? "سؤالك" : "Your question"}
-              placeholder={ar ? "اسأل عن مستنداتك" : "Ask about your documents, in English or Arabic"}
+              placeholder={ar ? "اسأل عن مستنداتك" : "Ask in English or Arabic"}
               className="w-full ps-4 pe-20 py-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm outline-none focus:ring-1 focus:ring-zinc-900 dark:focus:ring-white shadow-xs"
             />
             <button

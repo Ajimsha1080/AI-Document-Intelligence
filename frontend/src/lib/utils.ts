@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { uiLanguage } from "./i18n";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -26,6 +27,21 @@ export function formatCurrencyAED(amount: number, useArabicNumerals: boolean = f
     return `${toArabicIndicDigits(formattedStandard)} د.إ`;
   }
   return `AED ${formattedStandard}`;
+}
+
+/**
+ * One date-time style for the whole interface, in the interface language: "02 Dec 2026, 11:41".
+ * Arabic text is formatted as Arabic, so it reads correctly right to left.
+ */
+export function formatDateTime(value: string | number | Date | null | undefined, parts: "datetime" | "time" = "datetime"): string {
+  if (value === null || value === undefined || value === "") return "–";
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return "–";
+  const locale = uiLanguage() === "ar" ? "ar-AE-u-nu-latn" : "en-GB";
+  const time: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+  return parts === "time"
+    ? d.toLocaleTimeString(locale, time)
+    : d.toLocaleString(locale, { day: "2-digit", month: "short", year: "numeric", ...time });
 }
 
 /**

@@ -5,7 +5,7 @@ import { useApp } from "@/context/AppContext";
 import { tx } from "@/lib/i18n";
 import { AuditLogEntry } from "@/types";
 import { api } from "@/lib/api";
-import { csvCell, downloadBlob } from "@/lib/utils";
+import { csvCell, downloadBlob, formatDateTime } from "@/lib/utils";
 import { Send, Eye, EyeOff, Search, Download, Trash2 } from "lucide-react";
 
 type GovernanceTab = "audit" | "team" | "apikeys" | "retention" | "webhooks";
@@ -30,7 +30,10 @@ export function GovernanceScreen({ initialTab = "audit" }: { initialTab?: Govern
     currentUser,
     addUser,
     deleteUser,
+    documents,
+    language,
   } = useApp();
+  const fileNames = React.useMemo(() => new Map(documents.map((d) => [d.id, d.fileName])), [documents]);
 
   const [activeTab, setActiveTab] = useState<GovernanceTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
@@ -301,7 +304,7 @@ export function GovernanceScreen({ initialTab = "audit" }: { initialTab?: Govern
                   <th className="p-3 text-start">{tx("Actor")}</th>
                   <th className="p-3 text-start">{tx("Action")}</th>
                   <th className="p-3 text-start">{tx("Details")}</th>
-                  <th className="p-3 text-start">{tx("IP Address")}</th>
+                  <th className="p-3 text-start whitespace-nowrap">{tx("IP Address")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/60">
@@ -315,7 +318,7 @@ export function GovernanceScreen({ initialTab = "audit" }: { initialTab?: Govern
                   filteredLogs.map((log) => (
                     <tr key={log.id} className="hover:bg-zinc-50/60 dark:hover:bg-zinc-800/30">
                       <td className="p-3 font-medium text-zinc-400 whitespace-nowrap">
-                        {log.timestamp ? new Date(log.timestamp).toLocaleString() : "–"}
+                        {formatDateTime(log.timestamp)}
                       </td>
                       <td className="p-3">
                         <div className="flex items-center gap-2">
@@ -333,7 +336,12 @@ export function GovernanceScreen({ initialTab = "audit" }: { initialTab?: Govern
                         </span>
                       </td>
                       <td className="p-3 text-zinc-600 dark:text-zinc-400">
-                        {log.detailsEn}
+                        {language === "ar" ? log.detailsAr : log.detailsEn}
+                        {log.documentId && fileNames.has(log.documentId) && (
+                          <span dir="auto" className="block font-medium text-[11px] text-zinc-500 mt-0.5 truncate max-w-md">
+                            {fileNames.get(log.documentId)}
+                          </span>
+                        )}
                         {log.diff && (
                           <span className="block font-medium text-[10px] text-zinc-400 mt-0.5">
                             {log.diff.field}: {log.diff.oldValue} → {log.diff.newValue}

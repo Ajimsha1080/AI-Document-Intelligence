@@ -52,6 +52,12 @@ FIELD_ALIASES: Dict[str, List[str]] = {
 GENERIC_WORDS = {"amount", "number", "date", "name", "total", "code", "type", "id", "no", "num", "title", "value"}
 NAME_QUALIFIERS = {"company", "trade", "supplier", "vendor", "customer", "client", "business", "father", "mother", "bank"}
 
+VALID_ID_CONFIDENCE = 0.95
+# "(EN)", "(AR)", "(E)" after a label: a language marker, not part of the value
+LANGUAGE_MARKER = re.compile(r"^\((?:en|ar|eng|ara|english|arabic|e|a)\):?$", re.IGNORECASE)
+# Legal suffixes OCR often gets in mixed case ("L.L.c.")
+LEGAL_SUFFIX = re.compile(r"\b(l\.?\s?l\.?\s?c|f\.?z\.?e|f\.?z\.?c\.?o|fz-llc|p\.?j\.?s\.?c|pjsc|llc)\b\.?", re.IGNORECASE)
+
 EMIRATES_ID_FIELDS = [
     {"key": "full_name_en"}, {"key": "full_name_ar"}, {"key": "nationality_en"}, {"key": "nationality_ar"},
     {"key": "date_of_birth", "data_type": "date"}, {"key": "expiry_date", "data_type": "date"}, {"key": "sex"},
@@ -257,6 +263,8 @@ def _pick_value(spec: Dict[str, Any], tokens: List[Token]) -> Optional[Tuple[str
     key = spec["key"]
     data_type = spec.get("data_type") or "string"
     tokens = [t for t in tokens if t["text"].strip(EDGE_PUNCT) or t["text"] == "&"]
+    while tokens and LANGUAGE_MARKER.match(tokens[0]["text"].strip()):
+        tokens = tokens[1:]
     if not tokens:
         return None
 
@@ -318,8 +326,11 @@ def _pick_value(spec: Dict[str, Any], tokens: List[Token]) -> Optional[Tuple[str
         while tokens and ARABIC.search(tokens[0]["text"]):
             tokens = tokens[1:]
     tokens = [t for t in tokens if re.search(r"\w", t["text"]) or t["text"] == "&"][:12]
-    value = join_tokens(tokens)
-    return (value, value, tokens) if value else None
+    raw = join_tokens(tokens)
+    value = raw
+    if key.startswith("company_name") or key in ("supplier_name", "customer_name"):
+        value = LEGAL_SUFFIX.sub(lambda m: m.group(0).upper(), value)
+    return (value, raw, tokens) if value else None
 
 
 def _below(lines: List[Line], labels: List[List[LabelMatch]], match: LabelMatch) -> List[Token]:
@@ -332,16 +343,23 @@ def _below(lines: List[Line], labels: List[List[LabelMatch]], match: LabelMatch)
         return []
     if nxt[0]["top"] - first["bottom"] > 3 * max(0.005, first["bottom"] - first["top"]):
         return []
-    following = [m for m in labels[match.line] if m.start >= match.end]
-    limit = line[following[0].start]["left"] - 0.005 if following else max(last["right"] + 0.35, first["left"] + 0.5)
+    if ARABIC.search(first["text"]) and first.get("visual"):
+        # Right-to-left: the column runs leftwards from the label's right edge
+        preceding = [m for m in labels[match.line] if m.end <= match.start]
+        right = last["right"] + 0.05
+        left = line[preceding[-1].end - 1]["right"] + 0.005 if preceding else min(first["left"] - 0.35, last["right"] - 0.5)
+    else:
+        following = [m for m in labels[match.line] if m.start >= match.end]
+        left = first["left"] - 0.05
+        right = line[following[0].start]["left"] - 0.005 if following else max(last["right"] + 0.35, first["left"] + 0.5)
     picked = []
     for i, t in enumerate(nxt):
         if any(m.start <= i < m.end for m in labels[match.line + 1]):
             # The next line starts its own label in this column: the value is simply empty
-            if first["left"] - 0.05 <= t["left"] < limit:
+            if left <= t["left"] < right:
                 return []
             continue
-        if t["right"] > first["left"] - 0.05 and t["left"] < limit:
+        if t["right"] > left and t["left"] < right:
             picked.append(t)
     return picked
 
@@ -399,7 +417,11 @@ def find_emirates_id_number(tokens: List[Token]) -> ExtractedFieldData:
                 continue
             valid, formatted, _ = validate_emirates_id_number(m.group(0))
             if valid:
-                return _id_field(formatted, win)
+                field = _id_field(formatted, win)
+                # The check digit catches any single misread digit, so a number that passes it
+                # is trustworthy even when OCR was unsure (coloured or embossed print)
+                field.confidence = max(field.confidence, VALID_ID_CONFIDENCE)
+                return field
             digits = re.sub(r"\D", "", m.group(0))
             candidates.append((f"{digits[:3]}-{digits[3:7]}-{digits[7:14]}-{digits[14]}", win))
     if candidates:
@@ -429,7 +451,46 @@ def extract_emirates_id(schema_fields: List[Dict[str, Any]], tokens: List[Token]
     specs += [s for s in schema_fields if s["key"] not in known]
     # The ID label takes part so it can bound neighbouring values
     labelled = extract_by_labels(specs + [{"key": "id_number"}], tokens)
-    return [find_emirates_id_number(tokens)] + [f for f in labelled if f.field_name != "id_number"]
+    fields = [find_emirates_id_number(tokens)] + [f for f in labelled if f.field_name != "id_number"]
+    return _arabic_name_beside_latin(fields, tokens)
+
+
+def _arabic_name_beside_latin(fields: List[ExtractedFieldData], tokens: List[Token]) -> List[ExtractedFieldData]:
+    """
+    The Arabic name label is small and often misread, but the name itself sits within a few lines of the
+    English one. An all-Arabic line there that spells the same person is the Arabic name.
+    """
+    from app.services.cross_script import names_agree
+
+    by_key = {f.field_name: f for f in fields}
+    latin, arabic = by_key.get("full_name_en"), by_key.get("full_name_ar")
+    if not latin or not latin.value or not arabic or names_agree(latin.value, arabic.value):
+        return fields
+    lines = build_lines(tokens)
+    anchor = next(
+        (i for i, line in enumerate(lines) if latin.bounding_box and any(
+            abs(t["top"] - latin.bounding_box.y) < 0.01 and t.get("page_number", 1) == latin.page_number for t in line
+        )),
+        None,
+    )
+    if anchor is None:
+        return fields
+    for i in sorted(range(max(0, anchor - 3), min(len(lines), anchor + 4)), key=lambda i: abs(i - anchor)):
+        words = [t for t in lines[i] if ARABIC.search(t["text"]) and not re.search(r"\d", t["text"])]
+        if not 2 <= len(words) <= 8:
+            continue
+        value = join_tokens(words)
+        if names_agree(latin.value, value):
+            found = ExtractedFieldData(
+                field_name="full_name_ar",
+                value=value,
+                raw_value=value,
+                confidence=average_confidence(words),
+                page_number=words[0].get("page_number", 1),
+                bounding_box=union_box(words),
+            )
+            return [found if f.field_name == "full_name_ar" else f for f in fields]
+    return fields
 
 
 def normalize_specs(schema: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:

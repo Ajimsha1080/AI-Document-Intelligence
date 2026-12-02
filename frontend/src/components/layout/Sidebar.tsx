@@ -42,14 +42,12 @@ export function Sidebar() {
     {
       id: "command" as ScreenId,
       label: tx("Inbox"),
-      labelAr: "صندوق الوارد",
       icon: Inbox,
       badge: totalCount > 0 ? totalCount : undefined,
     },
     {
       id: "review" as ScreenId,
       label: tx("My review queue"),
-      labelAr: "طابور المراجعة",
       icon: CheckSquare,
       badge: needsReviewCount > 0 ? needsReviewCount : undefined,
       badgeAmber: true,
@@ -57,31 +55,26 @@ export function Sidebar() {
     {
       id: "ask" as ScreenId,
       label: tx("Ask documents"),
-      labelAr: "الاستعلام السيادي",
       icon: Sparkles,
     },
     {
       id: "schemas" as ScreenId,
       label: tx("Document types"),
-      labelAr: "أنواع المستندات",
       icon: FileCode2,
     },
     {
       id: "governance" as ScreenId,
       label: tx("Audit & access"),
-      labelAr: "التدقيق والحوكمة",
       icon: Shield,
     },
     {
       id: "team" as ScreenId,
       label: tx("Team"),
-      labelAr: "فريق العمل",
       icon: Users,
     },
     {
       id: "welcome" as ScreenId,
       label: tx("Getting started"),
-      labelAr: "دليل البدء",
       icon: Compass,
     },
   ];
@@ -133,7 +126,7 @@ export function Sidebar() {
                     active ? "text-zinc-950 dark:text-zinc-50" : "text-zinc-400"
                   }`}
                 />
-                <span className="truncate">{language === "ar" ? item.labelAr : item.label}</span>
+                <span className="truncate">{item.label}</span>
               </div>
 
               {item.badge !== undefined && (
@@ -212,7 +205,7 @@ export function Sidebar() {
             {tx("Processing runs on this server. No document content is sent to outside services.")}
           </p>
           <div className="pt-1.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs text-zinc-400 font-medium">
-            <span>{activeTenant.tier.split(" ")[0]}</span>
+            <span>{tx(activeTenant.tier.split(" ")[0])}</span>
             <span className="text-zinc-900 dark:text-zinc-100 font-bold">{tx("Demo")}</span>
           </div>
         </div>
