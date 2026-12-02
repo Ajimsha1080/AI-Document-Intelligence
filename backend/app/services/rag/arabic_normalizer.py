@@ -51,3 +51,20 @@ def normalize_arabic_text(text: str) -> str:
     t = re.sub(r"\s+", " ", t).strip()
 
     return t.lower()
+
+
+def singular(word: str) -> str:
+    """
+    English plural to singular for matching ("employees" finds "Employee", "policies" finds "policy").
+    Other words, Arabic included, are returned unchanged.
+    """
+    w = (word or "").lower()
+    if len(w) < 4 or not w.isascii() or not w.isalpha():
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("sses", "shes", "ches", "xes", "zes")):
+        return w[:-2]
+    if w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w

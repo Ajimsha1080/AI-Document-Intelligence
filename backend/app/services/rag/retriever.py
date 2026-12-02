@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.services.cross_script import name_variants, same_name
-from app.services.rag.arabic_normalizer import normalize_arabic_text
+from app.services.rag.arabic_normalizer import normalize_arabic_text, singular
 from app.services.rag.prompt_guard import check_prompt_injection
 from app.services.rag.providers import (
     RAG_STOPWORDS,
@@ -93,7 +93,10 @@ class HybridRetriever:
                 found[ch.id] = ch
         terms = sorted(query_terms(query), key=len, reverse=True)[:6]
         if terms:
-            clauses = [DocumentChunk.chunk_text_normalized.contains(t, autoescape=True) for t in terms]
+            clauses = [
+                DocumentChunk.chunk_text_normalized.contains(form, autoescape=True)
+                for t in terms for form in {t, singular(t)}
+            ]
             for ch in (await db.execute(scope.where(or_(*clauses)).limit(CANDIDATES * 4))).scalars():
                 found[ch.id] = ch
         return list(found.values())
@@ -124,7 +127,11 @@ class HybridRetriever:
             embedding = ch.embedding or []
             norm_chunk = ch.chunk_text_normalized or normalize_arabic_text(ch.chunk_text)
             words = {w.strip("?.,!؟،:;\"'()") for w in norm_chunk.split()}
-            hits = sum(1 for t in terms if t in words or any(same_name(v, w) for v in name_variants(t) for w in words))
+            singles = {singular(w) for w in words}
+            hits = sum(
+                1 for t in terms
+                if t in words or singular(t) in singles or any(same_name(v, w) for v in name_variants(t) for w in words)
+            )
             lexical = hits / max(1, len(terms))
             if norm_query and norm_query in norm_chunk:
                 lexical += 0.5

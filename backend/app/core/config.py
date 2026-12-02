@@ -110,6 +110,11 @@ class Settings(BaseSettings):
     LLM_ALLOWED_HOSTS: str = ""  # e.g. api.groq.com
     LLM_TIMEOUT_SECONDS: float = 30.0
     LLM_REASONING_EFFORT: str = "low"  # for reasoning models (gpt-oss); empty to omit
+    # Second model on the same service, used when the first is busy or rate-limited (e.g. openai/gpt-oss-20b)
+    LLM_FALLBACK_MODEL: str = ""
+    # Words of document text a summary/total/comparison question may send. 2500 (about 3,500 tokens) leaves room
+    # for two such questions a minute on an 8,000 tokens-per-minute plan (Groq free tier); raise it on a larger plan.
+    LLM_CONTEXT_WORDS: int = 2500
     
     # Model Provider ("local" | "uae_in_region" | "mock")
     MODEL_PROVIDER_BACKEND: str = "local"

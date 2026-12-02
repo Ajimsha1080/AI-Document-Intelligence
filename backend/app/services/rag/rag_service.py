@@ -5,6 +5,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.security import BIRTH_DATE_KEYS, PERSON_NAME_KEYS, mask_known_values, mask_pii_text, public_file_name
 from app.models.document import Document, ExtractedField
 from app.services.rag.catalog import answer_catalog
@@ -12,6 +13,7 @@ from app.services.rag.prompt_guard import check_prompt_injection, sanitize_untru
 from app.services.rag.providers import get_default_generator_provider
 from app.services.rag.query_router import names_subject, route_and_lookup_structured_field, subject_tokens
 from app.services.rag.retriever import HybridRetriever
+from app.services.rag.whole_document import broad_intent, fit_budget, load_pages
 
 logger = logging.getLogger("rag_service")
 
@@ -108,31 +110,78 @@ class SovereignRAGService:
         if previous and not subject_tokens(clean_query):
             search_query = f"{previous} {clean_query}"
 
+        intent = broad_intent(clean_query) if getattr(self.generator, "whole_documents", False) else None
         chunks = await self.retriever.retrieve(
-            db=db, tenant_id=tenant_id, query=search_query, document_id=document_id, top_k=top_k
+            db=db, tenant_id=tenant_id, query=search_query, document_id=document_id,
+            top_k=max(top_k, 30) if intent else top_k,
         )
         relevant = [
             c for c in chunks
             if c.get("rerank_score", 0.0) >= self.generator.threshold
             and names_subject(clean_query, c["chunk_text"], previous)
         ]
+        coverage = None
+        if intent:
+            # Summaries, totals, lists, counts, comparisons: whole pages of the best-matching document(s)
+            ranked = relevant or [c for c in chunks if names_subject(clean_query, c["chunk_text"], previous)]
+            if document_id:
+                targets = [document_id]
+            else:
+                # Every document whose best match is close to the best one (a list of staff can lose to a long
+                # policy that mentions "employees" often), at most three; the page budget then keeps the best pages
+                best: Dict[str, float] = {}
+                for c in ranked:
+                    best[c["document_id"]] = max(best.get(c["document_id"], 0.0), c.get("rerank_score", 0.0))
+                top = max(best.values(), default=0.0)
+                targets = [d for d, score in sorted(best.items(), key=lambda kv: -kv[1]) if score >= 0.6 * top][:3]
+            if targets:
+                pages = await load_pages(db, tenant_id, targets, include_unreviewed=bool(document_id))
+                scores: Dict[tuple, float] = {}
+                for c in chunks:
+                    key = (c["document_id"], c.get("page_number", 1))
+                    scores[key] = max(scores.get(key, 0.0), c.get("rerank_score", 0.0))
+                if len(targets) > 1:
+                    # Several documents: one that fits the budget is read whole; a larger one gives only the
+                    # pages that matched, so it cannot crowd out a short list or use up the model's rate limit
+                    size: Dict[str, int] = {}
+                    for p in pages:
+                        size[p["document_id"]] = size.get(p["document_id"], 0) + p["word_count"]
+                    pages = [
+                        p for p in pages
+                        if size[p["document_id"]] <= settings.LLM_CONTEXT_WORDS
+                        or scores.get((p["document_id"], p["page_number"]), 0.0) > 0
+                    ]
+                kept, used, total = fit_budget(pages, scores, settings.LLM_CONTEXT_WORDS)
+                if kept:
+                    for page in kept:
+                        page["rerank_score"] = scores.get((page["document_id"], page["page_number"]), 0.0)
+                    relevant = kept
+                    # The note is about one document read in part; with several it would mislead
+                    coverage = (used, total) if used < total and len(targets) == 1 else None
         if not relevant:
             return {"result": self._result(query, NOT_FOUND_EN, NOT_FOUND_AR, "hybrid_rag")}
 
-        relevant = relevant[: getattr(self.generator, "max_excerpts", 3)]
-        doc_ids = list({c["document_id"] for c in relevant})
-        names = dict(
-            (
-                await db.execute(
-                    select(Document.id, Document.file_name).where(
-                        Document.tenant_id == tenant_id, Document.id.in_(doc_ids)
-                    )
+        if not intent:
+            relevant = relevant[: getattr(self.generator, "max_excerpts", 3)]
+        doc_ids = list(dict.fromkeys(c["document_id"] for c in relevant))
+        rows = (
+            await db.execute(
+                select(Document.id, Document.file_name, Document.created_at).where(
+                    Document.tenant_id == tenant_id, Document.id.in_(doc_ids)
                 )
-            ).all()
-        )
+            )
+        ).all()
+        names = {r[0]: r[1] for r in rows}
+        uploaded = {r[0]: r[2] for r in rows}
         masker = await build_masker(db, tenant_id, doc_ids, mask)
         if hide_names:
             names = {did: public_file_name(did, name) for did, name in names.items()}
+        # The model is told which document and page each excerpt is from, so it can tell versions apart
+        for c in relevant:
+            when = uploaded.get(c["document_id"])
+            c["source_label"] = f'{names.get(c["document_id"]) or "document"}, page {c.get("page_number", 1)}' + (
+                f", uploaded {when:%Y-%m-%d %H:%M}" if when else ""
+            )
         citations = [
             {
                 "chunk_id": c["id"],
@@ -151,7 +200,9 @@ class SovereignRAGService:
             "masker": masker,
             "query": clean_query,
             "history": history,
-            "confidence": round(relevant[0]["rerank_score"], 3),
+            "confidence": round(max(c.get("rerank_score", 0.0) for c in relevant), 3),
+            "intent": intent,
+            "coverage": coverage,
         }
 
     async def answer_question(
@@ -169,7 +220,9 @@ class SovereignRAGService:
         if "result" in prepared:
             return prepared["result"]
 
-        generated = await self.generator.generate_async(prepared["query"], prepared["chunks"], prepared["history"])
+        generated = await self.generator.generate_async(
+            prepared["query"], prepared["chunks"], prepared["history"], **generator_options(prepared)
+        )
         masker: PiiMasker = prepared["masker"]
         not_found = generated["answer"].strip().rstrip(".").lower() == NOT_FOUND_EN.rstrip(".").lower()
         # Show only the sources the answer cites, numbered 1..n in the order the interface lists them
@@ -179,6 +232,10 @@ class SovereignRAGService:
             citations = [citations[old - 1] for old in mapping]
             generated["answer"] = renumber(generated["answer"], mapping)
             generated["answer_ar"] = renumber(generated["answer_ar"], mapping)
+        if prepared.get("coverage") and not not_found and generated.get("generator", "").startswith("api/"):
+            used, total = prepared["coverage"]
+            generated["answer"] += f"\n\n(Based on the {used} of {total} pages most related to the question.)"
+            generated["answer_ar"] += f"\n\n(استنادًا إلى {used} من {total} صفحة الأكثر صلة بالسؤال.)"
         result = self._result(
             query,
             NOT_FOUND_EN if not_found else masker(generated["answer"]),
@@ -198,7 +255,9 @@ class SovereignRAGService:
         """
         masker: PiiMasker = prepared["masker"]
         buffer: List[str] = []
-        async for item in self.generator.stream_generate(prepared["query"], prepared["chunks"], prepared["history"]):
+        async for item in self.generator.stream_generate(
+            prepared["query"], prepared["chunks"], prepared["history"], **generator_options(prepared)
+        ):
             if masker.enabled:
                 buffer.append(item["token"])
             else:
@@ -222,6 +281,13 @@ class SovereignRAGService:
 
 
 CITE = re.compile(r"\[(\d+)\]")
+
+
+def generator_options(prepared: Dict[str, Any]) -> Dict[str, Any]:
+    """Extra arguments for a generator that reads whole documents; none for the others."""
+    if not prepared.get("intent"):
+        return {}
+    return {"intent": prepared["intent"], "partial": bool(prepared.get("coverage"))}
 
 
 def cited_only(answer: str, citations: List[Dict[str, Any]]) -> Dict[int, int]:

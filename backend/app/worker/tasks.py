@@ -21,7 +21,10 @@ from app.services.document_type_service import ensure_default_document_types
 from app.services.event_bus import event_bus
 from app.services.model_engine.base import BoundingBox
 from app.services.model_engine.factory import get_model_provider
-from app.services.rag.chunker import chunk_document_tokens, chunk_text_fallback
+from app.services.rag.chunker import _get_coord, chunk_document_tokens, chunk_text_fallback
+from app.services.document_text_extractor import extract_structured_pages_text
+from app.services.rag.arabic_ocr import repair_backwards_arabic
+from app.services.rag.whole_document import table_summaries
 from app.services.rag.providers import get_default_embedding_provider
 from app.services.rag.retriever import store_pgvectors
 from app.services.storage_service import storage_service
@@ -106,10 +109,39 @@ def _page_chunks(pages, transforms: list) -> List[Dict[str, Any]]:
     chunks: List[Dict[str, Any]] = []
     for p in pages:
         blocks = [{"text": b["text"], "box": _map_box(b.get("box"), transforms)} for b in p.blocks]
+        # Arabic that OCR read backwards is put right for search (fields are extracted separately)
+        line_ids, line, prev = [], 0, None
+        for b in blocks:
+            box = b["box"]
+            if box and prev and abs(_get_coord(box, "y") - _get_coord(prev, "y")) > 0.5 * max(_get_coord(prev, "height"), 0.004):
+                line += 1
+            line_ids.append(line)
+            prev = box or prev
+        repaired = repair_backwards_arabic([b["text"] for b in blocks], line_ids)
+        # Words move only within their line, and chunks end at line ends, so each chunk's box is unchanged
+        blocks = [{"text": text, "box": b["box"]} for text, b in zip(repaired, blocks)]
         chunks.extend(chunk_document_tokens(
             blocks, target_chunk_tokens=CHUNK_WORDS, page_number=p.page_number, overlap=CHUNK_OVERLAP
         ))
     return chunks
+
+
+def _table_summary_chunks(content: bytes, doc: Document, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Exact column totals for spreadsheets and CSV files, indexed next to the table itself."""
+    try:
+        pages = extract_structured_pages_text(content, mime_type=doc.mime_type, filename=doc.file_name or "")
+    except Exception:
+        return []
+    if not pages:
+        return []
+    last_page = max((c.get("page_number", 1) for c in chunks), default=1)
+    next_index = 1 + max((c.get("chunk_index", 0) for c in chunks if c.get("page_number", 1) == last_page), default=-1)
+    out: List[Dict[str, Any]] = []
+    for summary in table_summaries(pages):
+        out.extend(chunk_text_fallback(summary, target_words=CHUNK_WORDS, page_number=last_page))
+    for i, chunk in enumerate(out):
+        chunk["chunk_index"] = next_index + i  # after the table, in reading order
+    return out
 
 
 async def reindex_document(document_id: str, tenant_id: str, db: AsyncSession) -> int:
@@ -132,6 +164,7 @@ async def reindex_document(document_id: str, tenant_id: str, db: AsyncSession) -
         provider._get_document_tokens_and_pages, processed, doc.mime_type, doc.file_name or ""
     )
     chunks = _page_chunks(pages, meta.get("transforms") or [])
+    chunks += _table_summary_chunks(raw_bytes, doc, chunks)
     if not chunks:
         fields = (await db.execute(select(ExtractedField).where(ExtractedField.document_id == doc.id))).scalars().all()
         lines = [f"{f.field_name}: {f.corrected_value or f.value}" for f in fields if (f.corrected_value or f.value)]
@@ -234,6 +267,7 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
 
         # 6. Index for search
         chunks = _page_chunks(extraction.pages, transforms)
+        chunks += _table_summary_chunks(raw_bytes, doc, chunks)
         if not chunks:
             lines = [f"{f.field_name}: {f.value}" for f in fields if f.value]
             chunks = chunk_text_fallback(" \n ".join(lines), target_words=30, page_number=1)
