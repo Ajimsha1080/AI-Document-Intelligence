@@ -98,3 +98,46 @@ async def test_invented_number_is_rejected(monkeypatch):
 
 async def test_citation_forms():
     assert normalize_citations("see 【2】 and [1†L3]") == "see [2] and [1]"
+
+
+def line(y, *texts):
+    return [{"text": t, "box": {"x": 0.05 + i * 0.05, "y": y, "width": 0.04, "height": 0.02}} for i, t in enumerate(texts)]
+
+
+async def test_table_rows_are_never_cut_and_every_chunk_keeps_the_header():
+    tokens = line(0.02, "Item", "|", "Price")
+    for r in range(60):
+        tokens += line(0.05 + r * 0.015, f"QT-{r}", "|", str(100 + r))
+    chunks = chunk_document_tokens(tokens, target_chunk_tokens=30, overlap=6)
+    assert len(chunks) > 3
+    for c in chunks:
+        assert c["chunk_text"].startswith("Item | Price")
+        body = c["chunk_text"].split()
+        assert len(body) % 3 == 0  # whole rows of three words only
+    assert "QT-59 | 159" in chunks[-1]["chunk_text"]
+
+
+async def test_spreadsheet_shows_real_sheet_name_and_repeats_header_on_each_page():
+    import io
+    import zipfile
+    from app.services.document_text_extractor import extract_structured_pages_text
+
+    rows = "".join(
+        f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>{"Code" if i == 1 else f"X{i}"}</t></is></c>'
+        f'<c r="B{i}" t="inlineStr"><is><t>{"Price" if i == 1 else i}</t></is></c></row>'
+        for i in range(1, 101)
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>')
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                   'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                   '<sheets><sheet name="Prices 2026" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>')
+    pages = extract_structured_pages_text(buf.getvalue(), filename="prices.xlsx")
+    assert len(pages) > 1
+    for page in pages:
+        assert page.startswith("=== Sheet: Prices 2026 ===") and "Code | Price" in page

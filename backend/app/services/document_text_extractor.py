@@ -129,7 +129,17 @@ def is_safe_utf8_text(content: bytes) -> bool:
     return disallowed_ctrl == 0
 
 
-def _paginate_lines(lines: List[str], max_chars: int = 92, lines_per_page: int = 42) -> List[str]:
+def _paginate_lines(lines: List[str], max_chars: int = 92, lines_per_page: int = 42, repeat: Optional[List[str]] = None) -> List[str]:
+    """Wraps and pages text. `repeat` (a table's title and header row) is shown again at the top of every later page."""
+    if repeat:
+        head = _paginate_lines(repeat, max_chars, lines_per_page=10_000)[0].split("\n")
+        body = _paginate_lines(lines, max_chars, lines_per_page=10_000)[0].split("\n")
+        first, rest = body[:lines_per_page], body[lines_per_page:]
+        room = max(1, lines_per_page - len(head))
+        pages = ["\n".join(first)]
+        for start in range(0, len(rest), room):
+            pages.append("\n".join(head + rest[start:start + room]))
+        return pages
     wrapped: List[str] = []
     for raw_line in lines:
         expanded = raw_line.replace("\t", "    ").rstrip()
@@ -178,6 +188,26 @@ def _col_letters_to_index(ref: str) -> int:
     return max(0, idx - 1)
 
 
+def _xlsx_sheet_titles(zf: zipfile.ZipFile, names: set) -> dict:
+    """Sheet names as the user sees them ("Price list 2026"), keyed by worksheet file. Empty if unreadable."""
+    if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+        return {}
+    try:
+        targets = {}
+        for rel in _read_xml(zf, "xl/_rels/workbook.xml.rels"):
+            target = rel.attrib.get("Target", "").lstrip("/")
+            targets[rel.attrib.get("Id")] = target if target.startswith("xl/") else f"xl/{target}"
+        titles = {}
+        for el in _read_xml(zf, "xl/workbook.xml").iter():
+            if el.tag.endswith("}sheet"):
+                rid = next((v for k, v in el.attrib.items() if k.endswith("}id")), None)
+                if rid in targets and el.attrib.get("name"):
+                    titles[targets[rid]] = el.attrib["name"]
+        return titles
+    except Exception:
+        return {}
+
+
 def _extract_xlsx_pages(content: bytes) -> List[str]:
     pages: List[str] = []
     with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
@@ -197,9 +227,11 @@ def _extract_xlsx_pages(content: bytes) -> List[str]:
         if not sheet_files:
             return ["(Empty workbook)"]
 
+        titles = _xlsx_sheet_titles(zf, names)
         for s_idx, sheet_name in enumerate(sheet_files, start=1):
             s_root = _read_xml(zf, sheet_name)
-            rows_lines: List[str] = [f"=== Worksheet {s_idx} ({sheet_name.rsplit('/', 1)[-1]}) ===", ""]
+            title = titles.get(sheet_name) or f"Worksheet {s_idx}"
+            rows_lines: List[str] = [f"=== Sheet: {title} ===", ""]
             for row in s_root.iter():
                 if not row.tag.endswith("}row"):
                     continue
@@ -231,7 +263,8 @@ def _extract_xlsx_pages(content: bytes) -> List[str]:
                     rendered = [row_cells.get(i, "").strip() for i in range(max_col + 1)]
                     if any(rendered):
                         rows_lines.append(" | ".join(rendered))
-            pages.extend(_paginate_lines(rows_lines))
+            header = next((l for l in rows_lines[1:] if l.strip()), None)
+            pages.extend(_paginate_lines(rows_lines, repeat=[rows_lines[0]] + ([header] if header else [])))
     return pages or ["(Empty workbook)"]
 
 
@@ -300,7 +333,7 @@ def extract_structured_pages_text(
             reader = csv.reader(io.StringIO(decoded), delimiter=delimiter)
             formatted_rows = [" | ".join(cell.strip() for cell in row) for row in reader if any(c.strip() for c in row)]
             if formatted_rows:
-                return _paginate_lines(formatted_rows)
+                return _paginate_lines(formatted_rows, repeat=formatted_rows[:1])
         except Exception:
             pass
 
