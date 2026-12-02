@@ -5,6 +5,7 @@ import { useApp } from "@/context/AppContext";
 import { tx } from "@/lib/i18n";
 import { api, RAGResponse } from "@/lib/api";
 import { csvCell } from "@/lib/utils";
+import { AnswerText } from "@/components/ask/AnswerText";
 import { Sparkles, ShieldCheck, CornerDownLeft, Download, Bookmark, AlertTriangle } from "lucide-react";
 
 interface CitationSource {
@@ -48,6 +49,7 @@ export function AskWorkspaceScreen() {
   const [savedQueries, setSavedQueries] = useState<string[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [activeSources, setActiveSources] = useState<CitationSource[]>([]);
+  const [highlighted, setHighlighted] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -70,7 +72,7 @@ export function AskWorkspaceScreen() {
   const exportAnswer = (m: Message) => {
     const rows: string[][] = [
       ["type", "citation", "document", "location", "text"],
-      ["answer", "", "", "", m.content],
+      ["answer", "", "", "", m.content.replace(/\*\*/g, "")],
       ...(m.citations || []).map((c) => ["citation", String(c.n), c.file, c.where, c.quote]),
     ];
     const csv = "﻿" + rows.map((r) => r.map(csvCell).join(",")).join("\n");
@@ -121,6 +123,7 @@ export function AskWorkspaceScreen() {
       const answer = toMessage(await api.rag.query(asked, { history }), asked);
       setMessages((prev) => [...prev, answer]);
       setActiveSources(answer.citations || []);
+      setHighlighted(null);
     } catch (err: any) {
       setActiveSources([]);
       setMessages((prev) => [...prev, { role: "assistant", content: err.message || "The question could not be answered.", failed: true }]);
@@ -214,17 +217,26 @@ export function AskWorkspaceScreen() {
                     {m.aiOffline && (
                       <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 flex items-center gap-1">
                         <AlertTriangle className="w-3 h-3" />
-                        {ar ? "نموذج الذكاء الاصطناعي غير متصل" : "AI model offline"}
+                        {ar ? "الذكاء الاصطناعي غير متاح الآن" : "AI unavailable right now"}
                       </span>
                     )}
                   </div>
-                  <p dir="auto" className={`text-sm leading-relaxed whitespace-pre-wrap ${m.failed ? "text-rose-600 dark:text-rose-400" : "text-zinc-800 dark:text-zinc-200"}`}>
-                    {m.content}
-                  </p>
+                  {m.failed ? (
+                    <p dir="auto" className="text-sm leading-relaxed whitespace-pre-wrap text-rose-600 dark:text-rose-400">{m.content}</p>
+                  ) : (
+                    <AnswerText
+                      text={m.content}
+                      className="text-zinc-800 dark:text-zinc-200"
+                      onCite={(n) => {
+                        setActiveSources(m.citations || []);
+                        setHighlighted(n);
+                      }}
+                    />
+                  )}
                   {!m.failed && (
                     <div className="flex items-center gap-2 text-xs">
                       {!!m.citations?.length && (
-                        <button type="button" onClick={() => setActiveSources(m.citations || [])} className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400">
+                        <button type="button" onClick={() => { setActiveSources(m.citations || []); setHighlighted(null); }} className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400">
                           {ar ? `${m.citations.length} مصادر` : `${m.citations.length} source${m.citations.length === 1 ? "" : "s"}`}
                         </button>
                       )}
@@ -304,7 +316,7 @@ export function AskWorkspaceScreen() {
                 setSelectedDocumentId(s.documentId);
                 setCurrentScreen("review");
               }}
-              className="w-full text-start p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 hover:border-zinc-400 flex flex-col gap-1.5 text-xs"
+              className={`w-full text-start p-3 rounded-xl border bg-zinc-50/50 dark:bg-zinc-950/40 hover:border-zinc-400 flex flex-col gap-1.5 text-xs ${highlighted === s.n ? "border-zinc-900 dark:border-zinc-100 ring-1 ring-zinc-900 dark:ring-zinc-100" : "border-zinc-200 dark:border-zinc-800"}`}
               title={ar ? "فتح المستند" : "Open document"}
             >
               <span className="flex items-center justify-between gap-2">
