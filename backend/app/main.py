@@ -284,6 +284,6 @@ async def system_status(actor: AuthenticatedActor = Depends(require_permission(P
         "ocr_engine": ocr.get("ocr_engine", "none"),
         "ocr_languages": ocr.get("ocr_languages", []),
         "rag_embedding_engine": loaded[0] if loaded else f"keyword hashing/{embedder.dim}dim",
-        "rag_generator": f"local_ollama/{llm}" if llm else "offline (extractive)",
+        "rag_generator": f"{getattr(rag_service.generator, 'kind', 'local_ollama')}/{llm}" if llm else "offline (extractive)",
         "llm_host_blocked": rag_service.generator.blocked,
     }

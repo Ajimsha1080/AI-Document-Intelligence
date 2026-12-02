@@ -100,6 +100,16 @@ class Settings(BaseSettings):
     OLLAMA_ALLOWED_HOSTS: str = ""
     DOCS_LLM_MODEL: str = "qwen2.5:3b"
     OLLAMA_TIMEOUT_SECONDS: float = 60.0
+    # Answers from an OpenAI-compatible API (Groq, a UAE GPU server running vLLM, ...) instead of Ollama.
+    # A host outside this machine is used only when listed in LLM_ALLOWED_HOSTS: document excerpts are sent to it.
+    LLM_PROVIDER: str = "ollama"  # "ollama" or "openai_compatible"
+    LLM_BASE_URL: str = ""  # e.g. https://api.groq.com/openai/v1
+    LLM_API_KEY: Optional[str] = None
+    GROQ_API_KEY: Optional[str] = None  # used when LLM_API_KEY is empty
+    LLM_MODEL: str = ""  # e.g. openai/gpt-oss-120b
+    LLM_ALLOWED_HOSTS: str = ""  # e.g. api.groq.com
+    LLM_TIMEOUT_SECONDS: float = 30.0
+    LLM_REASONING_EFFORT: str = "low"  # for reasoning models (gpt-oss); empty to omit
     
     # Model Provider ("local" | "uae_in_region" | "mock")
     MODEL_PROVIDER_BACKEND: str = "local"

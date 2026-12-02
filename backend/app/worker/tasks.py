@@ -28,7 +28,9 @@ from app.services.storage_service import storage_service
 
 logger = logging.getLogger("worker_task")
 
-CHUNK_WORDS = 40
+# About what the embedding model reads (128 sub-word tokens); neighbours overlap by CHUNK_OVERLAP words
+CHUNK_WORDS = 100
+CHUNK_OVERLAP = 25
 TYPE_MISMATCH_CONFIDENCE = 0.85
 
 
@@ -98,6 +100,46 @@ async def _index_chunks(db: AsyncSession, doc: Document, chunks: List[Dict[str, 
         ))
     await db.flush()
     await store_pgvectors(db, doc.id)
+
+
+def _page_chunks(pages, transforms: list) -> List[Dict[str, Any]]:
+    chunks: List[Dict[str, Any]] = []
+    for p in pages:
+        blocks = [{"text": b["text"], "box": _map_box(b.get("box"), transforms)} for b in p.blocks]
+        chunks.extend(chunk_document_tokens(
+            blocks, target_chunk_tokens=CHUNK_WORDS, page_number=p.page_number, overlap=CHUNK_OVERLAP
+        ))
+    return chunks
+
+
+async def reindex_document(document_id: str, tenant_id: str, db: AsyncSession) -> int:
+    """
+    Rebuilds only the search chunks and embeddings of a document, from its stored file.
+    Status, approval, fields and corrections are left exactly as they are. Returns the chunk count.
+    """
+    await bind_tenant(db, tenant_id)
+    doc = (await db.execute(
+        select(Document).where(and_(Document.id == document_id, Document.tenant_id == tenant_id))
+    )).scalar_one_or_none()
+    if not doc:
+        return 0
+    raw_bytes = await asyncio.to_thread(storage_service.get_document_bytes, doc.storage_path)
+    provider = get_model_provider()
+    processed, meta = await asyncio.to_thread(_prepare, raw_bytes, doc.mime_type, provider)
+    if not hasattr(provider, "_get_document_tokens_and_pages"):
+        return 0
+    _, pages, _ = await asyncio.to_thread(
+        provider._get_document_tokens_and_pages, processed, doc.mime_type, doc.file_name or ""
+    )
+    chunks = _page_chunks(pages, meta.get("transforms") or [])
+    if not chunks:
+        fields = (await db.execute(select(ExtractedField).where(ExtractedField.document_id == doc.id))).scalars().all()
+        lines = [f"{f.field_name}: {f.corrected_value or f.value}" for f in fields if (f.corrected_value or f.value)]
+        chunks = chunk_text_fallback(" \n ".join(lines), target_words=30, page_number=1)
+    await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
+    await _index_chunks(db, doc, chunks)
+    await db.commit()
+    return len(chunks)
 
 
 async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession) -> Optional[Document]:
@@ -191,10 +233,7 @@ async def _run_pipeline_core(document_id: str, tenant_id: str, db: AsyncSession)
             ))
 
         # 6. Index for search
-        chunks: List[Dict[str, Any]] = []
-        for p in extraction.pages:
-            blocks = [{"text": b["text"], "box": _map_box(b.get("box"), transforms)} for b in p.blocks]
-            chunks.extend(chunk_document_tokens(blocks, target_chunk_tokens=CHUNK_WORDS, page_number=p.page_number))
+        chunks = _page_chunks(extraction.pages, transforms)
         if not chunks:
             lines = [f"{f.field_name}: {f.value}" for f in fields if f.value]
             chunks = chunk_text_fallback(" \n ".join(lines), target_words=30, page_number=1)

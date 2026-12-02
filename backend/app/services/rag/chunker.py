@@ -25,58 +25,42 @@ def build_bounding_box_union(boxes: List[Any], page: int = 1) -> Optional[Dict[s
 
 def chunk_document_tokens(
     tokens: List[Dict[str, Any]],
-    target_chunk_tokens: int = 60,
-    page_number: int = 1
+    target_chunk_tokens: int = 100,
+    page_number: int = 1,
+    overlap: int = 25,
 ) -> List[Dict[str, Any]]:
     """
-    Layout-aware chunking from real OCR token sequences.
-    Groups sequential tokens into coherent chunks while tracking token boxes
-    and generating the union bounding box for every chunk.
+    Layout-aware chunking from real OCR token sequences, with the union bounding box of every chunk.
+    Consecutive chunks share `overlap` words, so a rule and its condition are not cut apart.
     """
-    if not tokens:
+    words = [(t.get("text", "").strip(), t.get("box") or {}) for t in tokens or []]
+    words = [w for w in words if w[0]]
+    if not words:
         return []
 
+    size = max(1, target_chunk_tokens)
+    step = max(1, size - max(0, min(overlap, size - 1)))
+    # Stop once a chunk reaches the end. The overlap means the last chunk always has more than
+    # `overlap` words, so no fragment is left on its own.
+    spans: List[List[int]] = []
+    for start in range(0, len(words), step):
+        end = min(len(words), start + size)
+        spans.append([start, end])
+        if end == len(words):
+            break
+
     chunks: List[Dict[str, Any]] = []
-    current_tokens: List[str] = []
-    current_boxes: List[Dict[str, float]] = []
-    chunk_index = 0
-
-    for token in tokens:
-        text = token.get("text", "").strip()
-        if not text:
-            continue
-
-        box = token.get("box") or {}
-        current_tokens.append(text)
-        if box:
-            current_boxes.append(box)
-
-        if len(current_tokens) >= target_chunk_tokens:
-            chunk_text = " ".join(current_tokens)
-            chunks.append({
-                "chunk_index": chunk_index,
-                "page_number": page_number,
-                "chunk_text": chunk_text,
-                "chunk_text_normalized": normalize_arabic_text(chunk_text),
-                "bounding_box": build_bounding_box_union(current_boxes, page=page_number),
-                "token_count": len(current_tokens)
-            })
-            chunk_index += 1
-            current_tokens = []
-            current_boxes = []
-
-    # Final residual chunk
-    if current_tokens:
-        chunk_text = " ".join(current_tokens)
+    for chunk_index, (start, end) in enumerate(spans):
+        part = words[start:end]
+        chunk_text = " ".join(text for text, _ in part)
         chunks.append({
             "chunk_index": chunk_index,
             "page_number": page_number,
             "chunk_text": chunk_text,
             "chunk_text_normalized": normalize_arabic_text(chunk_text),
-            "bounding_box": build_bounding_box_union(current_boxes, page=page_number),
-            "token_count": len(current_tokens)
+            "bounding_box": build_bounding_box_union([box for _, box in part if box], page=page_number),
+            "token_count": len(part),
         })
-
     return chunks
 
 def chunk_text_fallback(

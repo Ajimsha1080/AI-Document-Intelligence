@@ -118,7 +118,7 @@ class SovereignRAGService:
         if not relevant:
             return {"result": self._result(query, NOT_FOUND_EN, NOT_FOUND_AR, "hybrid_rag")}
 
-        relevant = relevant[:3]
+        relevant = relevant[: getattr(self.generator, "max_excerpts", 3)]
         doc_ids = list({c["document_id"] for c in relevant})
         names = dict(
             (

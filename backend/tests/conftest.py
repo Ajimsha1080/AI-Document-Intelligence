@@ -12,6 +12,12 @@ os.environ.update({
     "LOCAL_STORAGE_DIR": os.path.join(_tmp, "storage"),
     "REDIS_URL": "redis://127.0.0.1:1/0",
     "OLLAMA_HOST": "http://127.0.0.1:1",
+    # backend/.env may enable a hosted model: tests must never send anything to it
+    "LLM_PROVIDER": "ollama",
+    "LLM_BASE_URL": "",
+    "LLM_API_KEY": "",
+    "GROQ_API_KEY": "",
+    "LLM_ALLOWED_HOSTS": "",
 })
 os.environ["FASTEMBED_CACHE_DIR"] = ""
 for name in ("S3_ENDPOINT_URL", "DEFAULT_ADMIN_PASSWORD"):
