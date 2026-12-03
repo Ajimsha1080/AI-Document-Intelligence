@@ -3,10 +3,12 @@
 import React from "react";
 import { useApp } from "@/context/AppContext";
 import { tx } from "@/lib/i18n";
+import { useAiHost } from "@/lib/useAiHost";
 import { ArrowRight, Shield, Sparkles, UploadCloud } from "lucide-react";
 
 export function WelcomeScreen() {
   const { setCurrentScreen, setIsUploadModalOpen } = useApp();
+  const aiHost = useAiHost();
 
   return (
     <div className="max-w-4xl mx-auto flex flex-col gap-8 py-4">
@@ -110,10 +112,17 @@ export function WelcomeScreen() {
           </div>
           <div>
             <h4 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-              {tx("Local processing")}
+              {aiHost ? tx("Documents stay on this server") : tx("Local processing")}
             </h4>
             <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-              {tx("Tesseract OCR, FastEmbed search and Ollama run on your own servers.")}
+              {aiHost ? (
+                <>
+                  {tx("Tesseract OCR and FastEmbed search run on your own servers. Ask answers are written by")}{" "}
+                  <bdi className="font-medium">{aiHost}</bdi>.
+                </>
+              ) : (
+                tx("Tesseract OCR, FastEmbed search and Ollama run on your own servers.")
+              )}
             </p>
           </div>
         </div>

@@ -3,6 +3,7 @@
 import React from "react";
 import { useApp, ScreenId } from "@/context/AppContext";
 import { tx } from "@/lib/i18n";
+import { useAiHost } from "@/lib/useAiHost";
 import {
   Inbox,
   CheckSquare,
@@ -30,6 +31,7 @@ export function Sidebar() {
     stats,
     userRole,
   } = useApp();
+  const aiHost = useAiHost();
 
   const totalCount = stats?.total ?? documents.length;
   const needsReviewCount = stats?.by_status.needs_review ?? documents.filter((d) => d.status === "needs_review").length;
@@ -199,10 +201,18 @@ export function Sidebar() {
         <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 text-xs sm:text-sm flex flex-col gap-1.5">
           <div className="flex items-center gap-2 font-bold text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm">
             <ShieldCheck className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-            <span>{tx("Local processing")}</span>
+            <span>{aiHost ? tx("Documents stay on this server") : tx("Local processing")}</span>
           </div>
           <p className="text-[11px] sm:text-xs text-zinc-500 leading-snug">
-            {tx("Processing runs on this server. No document content is sent to outside services.")}
+            {aiHost ? (
+              <>
+                {tx("Reading and search run here. Ask answers are written by")}{" "}
+                <bdi className="font-medium">{aiHost}</bdi>
+                {tx(", which receives each question and the matching excerpts.")}
+              </>
+            ) : (
+              tx("Processing runs on this server. No document content is sent to outside services.")
+            )}
           </p>
           <div className="pt-1.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs text-zinc-400 font-medium">
             <span>{tx(activeTenant.tier.split(" ")[0])}</span>

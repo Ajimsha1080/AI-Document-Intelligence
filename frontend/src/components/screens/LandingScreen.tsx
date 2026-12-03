@@ -152,7 +152,7 @@ export function LandingScreen() {
             <span className="text-xs text-zinc-400 font-semibold">{tx("03 · LOCAL")}</span>
             <h3 className="font-bold text-base">{tx("Local processing")}</h3>
             <p className="text-xs text-zinc-500 leading-relaxed">
-              {tx("OCR, search and the language model run on your own servers, to support data residency under Federal Decree-Law No. 45/2021.")}
+              {tx("OCR, search and the language model can all run on your own servers, to support data residency under Federal Decree-Law No. 45/2021.")}
             </p>
           </div>
         </div>

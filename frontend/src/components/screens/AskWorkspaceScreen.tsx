@@ -168,7 +168,7 @@ export function AskWorkspaceScreen() {
         <div className="mt-auto p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-500 flex flex-col gap-1">
           <span className="font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            {ar ? "يعمل محلياً" : "Runs locally"}
+            {externalHost ? (ar ? "مستنداتك المعتمدة فقط" : "Approved documents only") : (ar ? "يعمل محلياً" : "Runs locally")}
           </span>
           <p className="leading-snug">
             {ar ? "الإجابات من مستنداتك المعتمدة فقط، وكل سؤال مسجل." : "Answers come from your approved documents only. Every question is audited."}
@@ -269,7 +269,7 @@ export function AskWorkspaceScreen() {
             <input
               ref={inputRef}
               type="text"
-              dir="auto"
+              dir={ar ? "rtl" : "ltr"}
               maxLength={1000}
               value={query}
               onChange={(e) => setQuery(e.target.value)}

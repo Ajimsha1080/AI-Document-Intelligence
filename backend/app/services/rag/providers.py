@@ -283,6 +283,15 @@ def has_content(answer: str) -> bool:
     return bool(re.search(r"\w", re.sub(r"\[\d+\]", "", answer or "")))
 
 
+LIST_MARKER = re.compile(r"(?m)^\s*\d{1,2}[.)]\s+")
+CITATION_MARK = re.compile(r"\[\d{1,2}\]")
+
+
+def stated_numbers(answer: str) -> set:
+    """Numbers an answer states as facts: list numbering ("7. ...") and citation marks ("[3]") left out."""
+    return numbers(CITATION_MARK.sub(" ", LIST_MARKER.sub("", answer or "")))
+
+
 def numbers(*texts: str) -> set:
     joined = " ".join(normalize_arabic_text(t or "") for t in texts).replace("٬", ",").replace("٫", ".")
     found = re.findall(r"\d[\d,.]*", joined)
@@ -399,7 +408,7 @@ class LocalOllamaGenerator(GeneratorProvider):
                     translated = await self._translate(client, model, answer, arabic)
                     if is_arabic(translated) == arabic and numbers(answer) == numbers(translated):
                         answer = translated
-            if has_content(answer) and numbers(answer) <= numbers(
+            if has_content(answer) and stated_numbers(answer) <= numbers(
                 query, question, *[c.get("chunk_text", "") for c in chunks]
             ) | {str(i) for i in range(1, len(chunks) + 1)}:
                 return {
@@ -594,7 +603,7 @@ class OpenAICompatibleGenerator(GeneratorProvider):
         allowed |= results
         if intent == "count":
             allowed |= {str(i) for i in range(0, 1001)}
-        if has_content(answer) and arithmetic_right and numbers(answer) <= allowed:
+        if has_content(answer) and arithmetic_right and stated_numbers(answer) <= allowed:
             return {"answer": answer, "answer_ar": answer, "generator": f"api/{self.last_model}", "ai_offline": False}
         logger.warning("Model answer rejected: empty, a wrong calculation, or a number that is not in the excerpts")
         return self.fallback.excerpt(chunks)

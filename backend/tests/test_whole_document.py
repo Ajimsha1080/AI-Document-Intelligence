@@ -150,3 +150,14 @@ async def test_plural_question_words_match_singular_document_words():
 
     assert [singular(w) for w in ["employees", "offices", "policies", "boxes"]] == ["employee", "office", "policy", "box"]
     assert [singular(w) for w in ["business", "status", "analysis", "الموظفين"]] == ["business", "status", "analysis", "الموظفين"]
+
+
+async def test_list_numbering_and_citations_are_not_treated_as_facts(monkeypatch):
+    from app.services.rag.providers import stated_numbers
+
+    answer = "Rules:\n1. Store records.\n7. Do not delete records. [3]\n8. Review yearly, fee AED 900."
+    assert stated_numbers(answer) == {"900"}
+    reply = "القواعد:\n1. تخزين السجلات.\n2. التسمية.\n3. المالك.\n[1]"
+    gen = generator(monkeypatch, [(200, reply)], [])
+    result = await gen.generate_async("ما هي القواعد؟", PAGE)
+    assert result["generator"] == "api/big-model"

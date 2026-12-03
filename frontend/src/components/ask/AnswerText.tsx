@@ -44,6 +44,34 @@ function inline(text: string, onCite: Props["onCite"], key: string): React.React
   return out;
 }
 
+const LIST_ITEM = /^\s*([-*•]|\d+[.)])\s+/;
+type Item = { text: string; number: number | null; children: Item[] };
+
+const indent = (line: string) => (line.match(/^\s*/)?.[0].length ?? 0);
+
+function parseItem(line: string): Item {
+  const marker = line.match(LIST_ITEM)?.[1] ?? "-";
+  return { text: line.replace(LIST_ITEM, ""), number: /^\d/.test(marker) ? parseInt(marker, 10) : null, children: [] };
+}
+
+function renderList(items: Item[], onCite: Props["onCite"], key: string): React.ReactNode {
+  const ordered = items.length > 0 && items[0].number !== null;
+  const ListTag = ordered ? "ol" : "ul";
+  // Written numbers are kept only when they count up; "1. 1. 1." (common in markdown) is numbered in order
+  const numbers = items.map((it) => it.number);
+  const keepNumbers = ordered && numbers.every((n, j) => n !== null && (j === 0 || n > (numbers[j - 1] as number)));
+  return (
+    <ListTag key={key} className={`${ordered ? "list-decimal" : "list-disc"} ps-5 space-y-1`}>
+      {items.map((it, j) => (
+        <li key={j} value={keepNumbers && it.number !== null ? it.number : undefined}>
+          {inline(it.text, onCite, `${key}i${j}`)}
+          {it.children.length > 0 && <div className="mt-1">{renderList(it.children, onCite, `${key}i${j}n`)}</div>}
+        </li>
+      ))}
+    </ListTag>
+  );
+}
+
 const cells = (line: string) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
 const isDivider = (line: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(line);
 
@@ -100,22 +128,28 @@ export function AnswerText({ text, onCite, className = "" }: Props) {
       );
       continue;
     }
-    // List: consecutive "- ", "* ", "• " or "1. " lines (indented lines nest one level)
-    if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
-      const items: { text: string; nested: boolean }[] = [];
-      const ordered = /^\s*\d+[.)]\s+/.test(line);
-      while (i < lines.length && /^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) {
-        items.push({ text: lines[i].replace(/^\s*([-*•]|\d+[.)])\s+/, ""), nested: /^\s{2,}/.test(lines[i]) });
+    // List: "- ", "* ", "• " or "1. " lines. Blank lines between items do not end the list, the number written
+    // in the text is the one shown, and indented items form a nested list under the item before them.
+    if (LIST_ITEM.test(line)) {
+      const items: Item[] = [];
+      const baseIndent = indent(line);
+      while (i < lines.length) {
+        if (!lines[i].trim()) {
+          let next = i + 1;
+          while (next < lines.length && !lines[next].trim()) next++;
+          if (next < lines.length && LIST_ITEM.test(lines[next])) {
+            i = next;
+            continue;
+          }
+          break;
+        }
+        if (!LIST_ITEM.test(lines[i])) break;
+        const item = parseItem(lines[i]);
+        if (indent(lines[i]) > baseIndent && items.length) items[items.length - 1].children.push(item);
+        else items.push(item);
         i++;
       }
-      const ListTag = ordered ? "ol" : "ul";
-      blocks.push(
-        <ListTag key={key} className={`${ordered ? "list-decimal" : "list-disc"} ps-5 space-y-0.5`}>
-          {items.map((it, j) => (
-            <li key={j} className={it.nested ? "ms-4" : ""}>{inline(it.text, onCite, `${key}i${j}`)}</li>
-          ))}
-        </ListTag>,
-      );
+      blocks.push(renderList(items, onCite, key));
       continue;
     }
     // Heading

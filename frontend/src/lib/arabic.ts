@@ -196,8 +196,13 @@ export const ARABIC: Record<string, string> = {
   "Checks Emirates ID check digits, TRN format (15 digits starting with 100) and expiry dates.":
     "يفحص رقم التحقق في الهوية وصيغة رقم التسجيل الضريبي (15 رقمًا تبدأ بـ100) وتواريخ الانتهاء.",
   "03 · LOCAL": "03 · محلي",
-  "OCR, search and the language model run on your own servers, to support data residency under Federal Decree-Law No. 45/2021.":
-    "تعمل القراءة الضوئية والبحث والنموذج اللغوي على خوادمك دعمًا لبقاء البيانات وفق المرسوم بقانون اتحادي رقم 45 لسنة 2021.",
+  "OCR, search and the language model can all run on your own servers, to support data residency under Federal Decree-Law No. 45/2021.":
+    "يمكن تشغيل القراءة الضوئية والبحث والنموذج اللغوي كلها على خوادمك دعمًا لبقاء البيانات وفق المرسوم بقانون اتحادي رقم 45 لسنة 2021.",
+  "Documents stay on this server": "تبقى المستندات على هذا الخادم",
+  "Reading and search run here. Ask answers are written by": "تتم القراءة والبحث هنا. تُكتب إجابات الأسئلة بواسطة",
+  ", which receives each question and the matching excerpts.": "، التي تتلقى كل سؤال والمقتطفات المطابقة.",
+  "Tesseract OCR and FastEmbed search run on your own servers. Ask answers are written by":
+    "تعمل القراءة الضوئية والبحث على خوادمك. تُكتب إجابات الأسئلة بواسطة",
   "Ready to see DocIntel in action?": "هل أنت جاهز لتجربة DocIntel؟",
   "Jump into the live platform workspace now.": "ادخل إلى مساحة العمل الآن.",
   "Enter Platform": "دخول المنصة",
