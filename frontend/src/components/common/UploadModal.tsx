@@ -72,7 +72,7 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
     try {
       const typeOverride = selectedType === "auto" ? undefined : selectedType;
       let lastUploadedDoc: any = null;
-      const failures: string[] = [];
+      const failures: { en: string; ar: string }[] = [];
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -91,12 +91,12 @@ export function UploadModal({ isOpen, onClose }: UploadModalProps) {
           });
         } catch (err: any) {
           // One bad file must not stop the rest
-          failures.push(`${file.name}: ${err.message}`);
+          failures.push({ en: `${file.name}: ${err.message}`, ar: `${file.name}: ${err.messageAr || err.message}` });
         }
       }
 
       for (const failure of failures.slice(0, 3)) {
-        showToast("error", failure, "تعذر تحميل أحد المستندات");
+        showToast("error", failure.en, failure.ar);
       }
       const uploaded = files.length - failures.length;
       await refreshDocuments();

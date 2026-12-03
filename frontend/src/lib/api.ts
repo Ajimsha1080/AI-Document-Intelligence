@@ -762,7 +762,12 @@ export const api: ApiAdapter = {
             } else {
               try {
                 const detail = JSON.parse(xhr.responseText).detail;
-                reject(new Error(typeof detail === "string" ? detail : "Document upload failed"));
+                // The server may explain in both languages, e.g. a file already in the workspace
+                const error: Error & { messageAr?: string } = new Error(
+                  typeof detail === "string" ? detail : detail?.message || "Document upload failed"
+                );
+                if (detail?.message_ar) error.messageAr = detail.message_ar;
+                reject(error);
               } catch {
                 reject(new Error(`Upload failed with status ${xhr.status}`));
               }
